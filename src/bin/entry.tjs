@@ -1,0 +1,113 @@
+// The request is restricted to one previously identified common-route line.
+var gcReport = [];
+var gcTimer;
+var gcTicks = 0;
+var gcNode;
+var gcExpectedSpeaker;
+var gcFirstSeen = false;
+var gcVoiceSeen = false;
+var gcMaxLength = 0;
+var gcHoldFrom = 0;
+
+function gcNote(value) {
+    gcReport.add(value);
+    gcReport.save(System.dataPath + "entry.txt");
+}
+
+function gcFail(message) {
+    gcNote("error=" + message);
+    System.exit(1);
+}
+// Called after the game has opened the scene data and before its sceneplay tag.
+function gcSeek() {
+    try {
+        var segment = world_object.player.scnStorage.data.root.scenes[1];
+        if (segment.label != "*dummy1") throw new Exception("unexpected scene label");
+        var expected = segment.texts[7];
+        if (expected[4].scnchart != gcNode.id || expected[2][0].voice != "miu002_001")
+            throw new Exception("target metadata differs from the verified common-route sample");
+        gcExpectedSpeaker = string expected[0];
+        gcNote("target ready");
+        world_object.scenestarttext(%["scene" => gcNode.storage + segment.label, "idx" => 8]);
+    } catch (e) { gcFail(e.message); }
+}
+
+function gcObserve() {
+    try {
+        if (++gcTicks >= 500) throw new Exception("target dialogue or voice did not finish");
+        var p = world_object.player;
+        if (p === void || p === null || p.curTextId === void || p.curTextId == "") return;
+        if (p.curStorage != gcNode.storage || p.curLabel != "*dummy1" || p.curTextId != 8)
+            throw new Exception("unexpected dialogue before completion");
+        var t = p.curText;
+        if (t === void || t === null) return;
+        if (!gcFirstSeen) {
+            var cn = t.language[2].text;
+            if (t.name != gcExpectedSpeaker || cn == "")
+                throw new Exception("speaker, dialogue or route mismatch");
+            gcNote("scene=" + gcNode.id + " label=" + p.curLabel + " line=" + p.curLine + " textId=" + p.curTextId);
+            gcNote("speaker=" + t.name);
+            gcNote("zh-CN=" + cn);
+            gcFirstSeen = true;
+        }
+        if (kag.currentTextLength > gcMaxLength) gcMaxLength = kag.currentTextLength;
+        // The per-dialogue flag can stay set after the sound buffer stops.
+        var status = kag.voices[0].status;
+        if (status == "play") {
+            if (string(kag.currentVoiceScript).indexOf("miu002_001.ogg") < 0)
+                throw new Exception("unexpected voice");
+            if (!gcVoiceSeen) gcNote("voice=miu002_001.ogg playing");
+            gcVoiceSeen = true;
+        } else if (status == "stop" && gcVoiceSeen && gcMaxLength > 0) {
+            if (!gcHoldFrom) {
+                gcNote("voice=finished displayed-length=" + gcMaxLength);
+                gcHoldFrom = System.getTickCount();
+            }
+            if (System.getTickCount() - gcHoldFrom < 6000) return;
+            gcNote("common-line-verified");
+            System.exit(0);
+        }
+    } catch (e) { gcFail(e.message); }
+}
+
+try {
+    if (!Storages.isExistentStorage(System.dataPath + "active")) System.exit(2);
+    gcNote("entered");
+    var gcOriginal = Storages.getPlacedPath("startup.tjs");
+    if (gcOriginal == "") throw new Exception("original startup.tjs not found");
+    gcNote("original=" + gcOriginal);
+    if (!Storages.isExistentStorage(System.dataPath + "initialize")) {
+        gcNote("entry-verified");
+        System.exit(0);
+    }
+    Scripts.execStorage("startup.tjs");
+    gcNote("original-returned");
+    if (typeof global.kag == "void" || typeof kag.mainConductor == "void")
+        throw new Exception("original scenario controller unavailable");
+    var gcScene = System.dataPath + "common-entry.ks";
+    if (!Storages.isExistentStorage(gcScene)) {
+        gcNote("original-inspected");
+        System.exit(0);
+    }
+    gcNode = ScnChartInfo.items[0][5];
+    if (gcNode.id != "com02*Main_part_2" || gcNode.type != "section")
+        throw new Exception("unexpected chart node");
+    tf.start_storage = gcNode.storage;
+    tf.start_target = gcNode.target;
+    gcNote("chart=" + gcNode.id);
+    // Let the game install its message-window macros and load the active UI
+    // configuration before taking the common-line entry instead of the title path.
+    var first = [];
+    first.load("first.ks");
+    var boundary = first.find('[syshook name="first.init"]');
+    if (boundary === void || boundary < 0 || first[boundary] != '[syshook name="first.init"]') throw new Exception("original UI initialization entry not found");
+    tf.gcEntry = gcScene;
+    first.insert(boundary + 1, '[jump storage=&tf.gcEntry target=*entry]');
+    var bootstrap = System.dataPath + "common-bootstrap.ks";
+    first.save(bootstrap);
+    kag.mainConductor.loadScenario(bootstrap);
+    kag.mainConductor.start();
+    gcTimer = new Timer(global, "gcObserve");
+    gcTimer.interval = 40;
+    gcTimer.enabled = true;
+} catch (e) { gcFail(e.message); }
