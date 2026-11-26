@@ -3,3 +3,12 @@ name = "galclipper"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "galc"
+
+[[test]]
+name = "search"
+path = "agent/search_tests.rs"
+
+[dependencies]
+emote-psb = "0.8"
+serde = { version = "1", features = ["derive"] }
