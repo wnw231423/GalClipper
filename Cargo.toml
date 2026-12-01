@@ -9,6 +9,10 @@ default-run = "galc"
 name = "search"
 path = "agent/search_tests.rs"
 
+[[test]]
+name = "playback"
+path = "agent/playback_tests.rs"
+
 [dependencies]
 emote-psb = "0.8"
 serde = { version = "1", features = ["derive"] }

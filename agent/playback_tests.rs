@@ -1,0 +1,480 @@
+use galclipper::dracuriot::play::{
+    encode_playlist_tsv, encode_utf16le_bom, generate_playlist_ks, parse_runtime_event,
+    resolve_game_executable,
+};
+use galclipper::{
+    CatalogEntry, CatalogWriter, GameAdapter, GameDescriptor, GameRegistry, IndexSummary,
+    Language, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
+    PlaybackPlan, PlaybackSession, Position, parse_selection, search, select_positions, workflow,
+};
+use std::error::Error;
+use std::fs;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const LINES: &str = "a.ks\t*intro\t8\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好\t美羽\t早安\n\
+                     b.ks\t*other\t1\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好2\t美羽\t早安\n\
+                     c.ks\t*next\t15\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好3\t美羽\t早安\n\
+                     d.ks\t*end\t4\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好4\t美羽\t早安";
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("{prefix}-{stamp}-{}", std::process::id()))
+}
+
+#[test]
+fn parses_multi_selection_ranges_and_deduplicates_in_order() {
+    assert_eq!(parse_selection("", 4).unwrap(), Vec::<usize>::new());
+    assert_eq!(parse_selection("  q  ", 4).unwrap(), Vec::<usize>::new());
+    assert_eq!(parse_selection("all", 4).unwrap(), vec![0, 1, 2, 3]);
+    assert_eq!(parse_selection("*", 4).unwrap(), vec![0, 1, 2, 3]);
+    assert_eq!(parse_selection("3, 1，3; 2-4", 4).unwrap(), vec![2, 0, 1, 3]);
+    assert_eq!(parse_selection("4~2", 4).unwrap(), vec![3, 2, 1]);
+    assert_eq!(parse_selection("2..3 1", 4).unwrap(), vec![1, 2, 0]);
+}
+
+#[test]
+fn rejects_invalid_selection_specs() {
+    assert!(parse_selection("0", 4).is_err());
+    assert!(parse_selection("5", 4).is_err());
+    assert!(parse_selection("1-", 4).is_err());
+    assert!(parse_selection("-2", 4).is_err());
+    assert!(parse_selection("1-2-3", 4).is_err());
+    assert!(parse_selection("abc", 4).is_err());
+    assert!(parse_selection("1", 0).is_err());
+}
+
+#[test]
+fn selects_positions_in_chosen_order() {
+    let hits = search(LINES, "美羽", "早上好", Language::SimplifiedChinese).unwrap();
+    let indices = parse_selection("4, 2", hits.len()).unwrap();
+    let positions = select_positions(&hits, &indices).unwrap();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].storage, "d.ks");
+    assert_eq!(positions[0].label, "*end");
+    assert_eq!(positions[0].text_index.get(), 4);
+    assert_eq!(positions[1].storage, "b.ks");
+    assert_eq!(positions[1].text_index.get(), 1);
+    assert!(select_positions(&hits, &[99]).is_err());
+}
+
+#[test]
+fn generates_continuous_playlist_and_utf16le_encoding() {
+    let positions = vec![
+        Position {
+            storage: "x_★本編－その２（覚醒）.ks".into(),
+            label: "*dummy1".into(),
+            text_index: NonZeroU32::new(8).unwrap(),
+        },
+        Position {
+            storage: "x_美羽－その４（初体験）.ks".into(),
+            label: "*dummy1".into(),
+            text_index: NonZeroU32::new(3).unwrap(),
+        },
+    ];
+    let ks = generate_playlist_ks(&positions);
+    assert!(ks.contains("*entry\r\n[eval exp=\"gcInitPlayback()\"]\r\n"));
+    assert!(ks.contains("*item_0\r\n[eval exp=\"gcPrepareItem(0)\"]\r\n"));
+    assert!(ks.contains("*item_1\r\n[eval exp=\"gcPrepareItem(1)\"]\r\n"));
+    assert!(ks.contains("[eval exp=\"gcSeekItem(1)\"]\r\n"));
+    assert!(ks.contains("[eval exp=\"gcRestoreMode()\"]\r\n[sceneplay]\r\n"));
+    assert!(ks.contains("*done\r\n[eval exp=\"gcFinishPlayback()\"]\r\n[s]\r\n"));
+
+    let tsv = encode_playlist_tsv(&positions);
+    assert_eq!(
+        tsv,
+        "x_★本編－その２（覚醒）.ks\t*dummy1\t8\r\nx_美羽－その４（初体験）.ks\t*dummy1\t3\r\n"
+    );
+
+    let encoded = encode_utf16le_bom(&tsv);
+    assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
+    let words: Vec<u16> = encoded[2..]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(String::from_utf16(&words).unwrap(), tsv);
+}
+
+#[test]
+fn resolves_explicit_game_dir_and_prefers_64bit() {
+    let dir = unique_temp_dir("galc-game-test");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Missing data.xp3 fails.
+    assert!(resolve_game_executable(Some(&dir)).is_err());
+
+    fs::write(dir.join("data.xp3"), b"").unwrap();
+    fs::write(dir.join("dracuriot.exe"), b"").unwrap();
+    assert_eq!(
+        resolve_game_executable(Some(&dir)).unwrap(),
+        std::path::absolute(dir.join("dracuriot.exe")).unwrap()
+    );
+
+    fs::write(dir.join("dracuriot64.exe"), b"").unwrap();
+    assert_eq!(
+        resolve_game_executable(Some(&dir)).unwrap(),
+        std::path::absolute(dir.join("dracuriot64.exe")).unwrap()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_writer_round_trips_and_cleans_up_aborted_temp() {
+    let dir = unique_temp_dir("galc-catalog-test");
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("dialogue.tsv");
+
+    // Dropped without finish() leaves no output or temp file.
+    {
+        let mut writer = CatalogWriter::create(&out).unwrap();
+        writer
+            .write_entry(&CatalogEntry {
+                position: Position {
+                    storage: "scene1.ks".into(),
+                    label: "*l1".into(),
+                    text_index: NonZeroU32::new(1).unwrap(),
+                },
+                canonical_speaker: "Hero",
+                translations: [("Hero", "hi"); 4],
+            })
+            .unwrap();
+        assert_eq!(writer.count(), 1);
+    }
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+    // Finished writer sanitizes control characters and is searchable.
+    let mut writer = CatalogWriter::create(&out).unwrap();
+    writer
+        .write_entry(&CatalogEntry {
+            position: Position {
+                storage: "ch01.ks".into(),
+                label: "*start".into(),
+                text_index: NonZeroU32::new(42).unwrap(),
+            },
+            canonical_speaker: "美羽",
+            translations: [
+                ("美羽", "「おはよう\\n佑斗」"),
+                ("Miu", "Good\tmorning\r\nYuto"),
+                ("美羽", "早上好\n佑斗"),
+                ("美羽", "早安"),
+            ],
+        })
+        .unwrap();
+    assert_eq!(writer.finish().unwrap(), 1);
+
+    let catalog = fs::read_to_string(&out).unwrap();
+    let hits = search(&catalog, "Miu", "morning Yuto", Language::English).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].position.to_string(), "ch01.ks *start #42");
+    assert_eq!(hits[0].text, "Good morning Yuto");
+
+    let cn_hits = search(&catalog, "美羽", "早上好 佑斗", Language::SimplifiedChinese).unwrap();
+    assert_eq!(cn_hits.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct MockConfig {
+    id: &'static str,
+    aliases: &'static [&'static str],
+    marker_file: &'static str,
+    fail_session: bool,
+}
+
+struct MockAdapter {
+    cfg: MockConfig,
+    last_run_dir: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl GameAdapter for MockAdapter {
+    fn descriptor(&self) -> GameDescriptor {
+        GameDescriptor {
+            id: self.cfg.id,
+            display_name: self.cfg.id,
+            engine: "MockEngine",
+            catalog_namespace: self.cfg.id,
+            aliases: self.cfg.aliases,
+        }
+    }
+
+    fn resolve_executable(&self, explicit: Option<&Path>) -> Result<PathBuf, Box<dyn Error>> {
+        let dir = explicit.ok_or("missing path")?;
+        if dir.join(self.cfg.marker_file).is_file() {
+            Ok(dir.join("game.exe"))
+        } else {
+            Err("marker not found".into())
+        }
+    }
+
+    fn index_scripts(
+        &self,
+        _source_dir: &Path,
+        writer: &mut CatalogWriter,
+    ) -> Result<IndexSummary, Box<dyn Error>> {
+        writer.write_entry(&CatalogEntry {
+            position: Position {
+                storage: "mock.txt".into(),
+                label: String::new(),
+                text_index: NonZeroU32::new(7).unwrap(),
+            },
+            canonical_speaker: "Alice",
+            translations: [("Alice", "Hello"), ("Alice", "Hello"), ("爱丽丝", "你好"), ("愛麗絲", "你好")],
+        })?;
+        Ok(IndexSummary {
+            scripts: 1,
+            lines: 1,
+        })
+    }
+
+    fn launch_playback(
+        &self,
+        plan: &PlaybackPlan,
+        run_dir: &Path,
+    ) -> Result<Box<dyn PlaybackSession>, Box<dyn Error>> {
+        *self.last_run_dir.lock().unwrap() = Some(run_dir.to_path_buf());
+        fs::write(run_dir.join("marker.txt"), b"ok")?;
+        Ok(Box::new(MockSession {
+            items: plan.items.clone(),
+            fail: self.cfg.fail_session,
+        }))
+    }
+}
+
+struct MockSession {
+    items: Vec<PlaybackItem>,
+    fail: bool,
+}
+
+impl PlaybackSession for MockSession {
+    fn run(
+        self: Box<Self>,
+        observer: &mut dyn PlaybackObserver,
+    ) -> Result<PlaybackOutcome, Box<dyn Error>> {
+        observer.on_event(&PlaybackEvent::SessionStarted { pid: Some(1234) })?;
+        for (index, item) in self.items.iter().enumerate() {
+            observer.on_event(&PlaybackEvent::LineStarted {
+                index,
+                position: item.position.clone(),
+            })?;
+            if self.fail {
+                return Err("mock playback error".into());
+            }
+            observer.on_event(&PlaybackEvent::LineFinished { index })?;
+        }
+        observer.on_event(&PlaybackEvent::Completed)?;
+        Ok(PlaybackOutcome::Completed)
+    }
+}
+
+#[derive(Default)]
+struct RecordingObserver {
+    events: Vec<PlaybackEvent>,
+    fail_on_line_started: bool,
+}
+
+impl PlaybackObserver for RecordingObserver {
+    fn on_event(&mut self, event: &PlaybackEvent) -> Result<(), Box<dyn Error>> {
+        if self.fail_on_line_started && matches!(event, PlaybackEvent::LineStarted { .. }) {
+            return Err("observer aborted".into());
+        }
+        self.events.push(event.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn registry_resolves_by_id_alias_and_game_path() {
+    let dir = unique_temp_dir("galc-registry-test");
+    let game_a = dir.join("game-a");
+    let game_b = dir.join("game-b");
+    fs::create_dir_all(&game_a).unwrap();
+    fs::create_dir_all(&game_b).unwrap();
+    fs::write(game_a.join("alpha.pak"), b"").unwrap();
+    fs::write(game_b.join("beta.pak"), b"").unwrap();
+
+    let mut registry = GameRegistry::new();
+    assert!(registry.resolve(None, None).is_err());
+
+    registry.register(Box::new(MockAdapter {
+        cfg: MockConfig {
+            id: "alpha",
+            aliases: &["a-game"],
+            marker_file: "alpha.pak",
+            fail_session: false,
+        },
+        last_run_dir: Arc::default(),
+    }));
+    // Single registered adapter is chosen by default.
+    assert_eq!(registry.resolve(None, None).unwrap().descriptor().id, "alpha");
+
+    registry.register(Box::new(MockAdapter {
+        cfg: MockConfig {
+            id: "beta",
+            aliases: &["b-game"],
+            marker_file: "beta.pak",
+            fail_session: false,
+        },
+        last_run_dir: Arc::default(),
+    }));
+
+    // Multiple adapters require explicit --adapter or matching game path.
+    assert!(registry.resolve(None, None).is_err());
+    assert_eq!(registry.resolve(Some("B-GAME"), None).unwrap().descriptor().id, "beta");
+    assert_eq!(registry.resolve(None, Some(&game_a)).unwrap().descriptor().id, "alpha");
+    assert_eq!(registry.resolve(None, Some(&game_b)).unwrap().descriptor().id, "beta");
+    assert!(registry.resolve(Some("unknown"), None).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
+    let dir = unique_temp_dir("galc-workflow-test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("mock.pak"), b"").unwrap();
+
+    let last_run_dir = Arc::new(Mutex::new(None));
+    let adapter = MockAdapter {
+        cfg: MockConfig {
+            id: "mock",
+            aliases: &[],
+            marker_file: "mock.pak",
+            fail_session: false,
+        },
+        last_run_dir: Arc::clone(&last_run_dir),
+    };
+
+    let catalog_path = dir.join("dialogue.tsv");
+    let summary = workflow::index_game(&adapter, &dir, &catalog_path).unwrap();
+    assert_eq!(summary, IndexSummary { scripts: 1, lines: 1 });
+    let catalog = workflow::load_catalog(&catalog_path).unwrap();
+    let hits = search(&catalog, "爱丽丝", "你好", Language::SimplifiedChinese).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(adapter.format_position(&hits[0].position), "mock.txt #7");
+
+    let items = vec![PlaybackItem {
+        position: hits[0].position.clone(),
+        speaker: hits[0].speaker.to_owned(),
+        text: hits[0].text.to_owned(),
+    }];
+    let mut observer = RecordingObserver::default();
+    let outcome = workflow::play_items(
+        &adapter,
+        Some(&dir),
+        items.clone(),
+        PlaybackMode::Automated,
+        &mut observer,
+    )
+    .unwrap();
+    assert_eq!(outcome, PlaybackOutcome::Completed);
+    assert_eq!(
+        observer.events,
+        vec![
+            PlaybackEvent::SessionStarted { pid: Some(1234) },
+            PlaybackEvent::LineStarted {
+                index: 0,
+                position: hits[0].position.clone(),
+            },
+            PlaybackEvent::LineFinished { index: 0 },
+            PlaybackEvent::Completed,
+        ]
+    );
+    // Run workspace is cleaned up on success.
+    let success_run_dir = last_run_dir.lock().unwrap().clone().unwrap();
+    assert!(!success_run_dir.exists());
+
+    // Observer failure aborts playback and preserves workspace for diagnostics.
+    let mut failing_observer = RecordingObserver {
+        events: Vec::new(),
+        fail_on_line_started: true,
+    };
+    let err = workflow::play_items(
+        &adapter,
+        Some(&dir),
+        items.clone(),
+        PlaybackMode::Interactive,
+        &mut failing_observer,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("observer aborted"));
+    let failed_run_dir = last_run_dir.lock().unwrap().clone().unwrap();
+    assert!(failed_run_dir.exists());
+    let _ = fs::remove_dir_all(&failed_run_dir);
+
+    // Session failure preserves workspace too.
+    let failing_adapter = MockAdapter {
+        cfg: MockConfig {
+            id: "mock",
+            aliases: &[],
+            marker_file: "mock.pak",
+            fail_session: true,
+        },
+        last_run_dir: Arc::clone(&last_run_dir),
+    };
+    let err = workflow::play_items(
+        &failing_adapter,
+        Some(&dir),
+        items,
+        PlaybackMode::Interactive,
+        &mut RecordingObserver::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("mock playback error"));
+    let err_run_dir = last_run_dir.lock().unwrap().clone().unwrap();
+    assert!(err_run_dir.exists());
+    let _ = fs::remove_dir_all(&err_run_dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_dracuriot_runtime_event_lines() {
+    let items = vec![PlaybackItem {
+        position: Position {
+            storage: "a.ks".into(),
+            label: "*dummy1".into(),
+            text_index: NonZeroU32::new(8).unwrap(),
+        },
+        speaker: "美羽".into(),
+        text: "「早上好」".into(),
+    }];
+
+    assert_eq!(
+        parse_runtime_event("entered", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::SessionStarted { pid: Some(99) })
+    );
+    assert_eq!(
+        parse_runtime_event("playback-init count=1", Some(99), &items).unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_runtime_event("playing=0 storage=a.ks label=*dummy1 textId=8 line=50", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::LineStarted {
+            index: 0,
+            position: items[0].position.clone(),
+        })
+    );
+    assert_eq!(
+        parse_runtime_event("finished=0", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::LineFinished { index: 0 })
+    );
+    assert_eq!(
+        parse_runtime_event("playback-completed", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::Completed)
+    );
+    assert_eq!(
+        parse_runtime_event("window-closed", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::WindowClosed)
+    );
+    assert!(parse_runtime_event("playing=5 storage=a.ks", Some(99), &items).is_err());
+    assert_eq!(
+        parse_runtime_event("error=boom", Some(99), &items).unwrap_err(),
+        "boom"
+    );
+}

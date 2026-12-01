@@ -78,7 +78,7 @@ def main():
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
                         "RemoteSigned", "-File", str(adapter), str(args.game.resolve()), str(work)],
                        check=True)
-        subprocess.run([args.galc, "index", str(work / "scenes")], check=True)
+        subprocess.run([args.galc, "index", str(work / "scenes"), "--adapter", "dracuriot"], check=True)
 
 
 if __name__ == "__main__":

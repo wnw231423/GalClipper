@@ -1,0 +1,168 @@
+var gcReport = [];
+var gcItems = [];
+var gcCurrentIndex = -1;
+var gcTargetIdx = -1;
+var gcTargetReached = false;
+var gcActive = false;
+var gcAutoEnabled = false;
+var gcHookedPlayer = void;
+var gcOrigPlay = void;
+var gcOrigShutdown = void;
+var gcClosing = false;
+
+function gcNote(value) {
+    gcReport.add(value);
+    gcReport.save(System.dataPath + "entry.txt");
+}
+
+function gcFail(message) {
+    gcNote("error=" + message);
+    System.exit(1);
+}
+
+function gcLoadPlaylist() {
+    var path = System.dataPath + "playlist.tsv";
+    if (!Storages.isExistentStorage(path)) {
+        throw new Exception("playlist.tsv not found");
+    }
+    var lines = [];
+    lines.load(path);
+    for (var i = 0; i < lines.count; i++) {
+        var line = lines[i];
+        if (line === void || line == "") continue;
+        var cols = line.split("\t");
+        if (cols.count < 3) {
+            throw new Exception("invalid playlist line " + (i + 1));
+        }
+        gcItems.add(%[
+            "storage" => cols[0],
+            "label" => cols[1],
+            "idx" => +cols[2]
+        ]);
+    }
+    if (gcItems.count == 0) {
+        throw new Exception("playlist is empty");
+    }
+}
+
+function gcInitPlayback() {
+    gcNote("playback-init count=" + gcItems.count);
+    if (Storages.isExistentStorage(System.dataPath + "auto-mode")) {
+        gcAutoEnabled = true;
+    }
+    if (typeof kag.shutdown == "Object" && gcOrigShutdown === void) {
+        gcOrigShutdown = kag.shutdown;
+        kag.shutdown = function() {
+            if (!gcClosing) {
+                gcClosing = true;
+                gcNote("window-closed");
+            }
+            return gcOrigShutdown();
+        };
+    }
+}
+
+function gcEnsurePlayerHook() {
+    var p = world_object.player;
+    if (p === void || p === null) {
+        throw new Exception("world_object.player unavailable");
+    }
+    if (p !== gcHookedPlayer) {
+        gcHookedPlayer = p;
+        gcOrigPlay = p.play;
+        p.play = function() {
+            if (gcActive && gcTargetReached) {
+                gcActive = false;
+                gcNote("finished=" + gcCurrentIndex);
+                return 0;
+            }
+            var r = gcOrigPlay();
+            if (gcActive && this.curTextId == gcTargetIdx) {
+                gcTargetReached = true;
+                gcNote(
+                    "playing=" + gcCurrentIndex
+                    + " storage=" + this.curStorage
+                    + " label=" + this.curLabel
+                    + " textId=" + this.curTextId
+                    + " line=" + this.curLine
+                );
+            }
+            return r;
+        };
+    }
+}
+
+function gcPrepareItem(index) {
+    try {
+        if (index > 0) {
+            gcAutoEnabled = (typeof kag.autoMode != "undefined" && kag.autoMode);
+        }
+        try {
+            if (typeof kag.stopAllVoices == "Object") kag.stopAllVoices();
+        } catch (e) {}
+        gcCurrentIndex = index;
+        gcTargetIdx = gcItems[index]["idx"];
+        gcTargetReached = false;
+        gcActive = false;
+        tf.start_storage = gcItems[index]["storage"];
+    } catch (e) {
+        gcFail("prepare(" + index + "): " + e.message);
+    }
+}
+
+function gcSeekItem(index) {
+    try {
+        gcEnsurePlayerHook();
+        var item = gcItems[index];
+        gcActive = true;
+        world_object.scenestarttext(%["scene" => item["storage"] + item["label"], "idx" => item["idx"]]);
+    } catch (e) {
+        gcFail("seek(" + index + "): " + e.message);
+    }
+}
+
+function gcRestoreMode() {
+    try {
+        if (gcAutoEnabled && typeof kag.enterAutoMode == "Object") {
+            kag.enterAutoMode();
+        }
+    } catch (e) {}
+}
+
+function gcFinishPlayback() {
+    gcClosing = true;
+    gcNote("playback-completed");
+    System.exit(0);
+}
+
+try {
+    if (!Storages.isExistentStorage(System.dataPath + "active")) System.exit(2);
+    gcNote("entered");
+    if (Storages.getPlacedPath("startup.tjs") == "") {
+        throw new Exception("original startup.tjs not found");
+    }
+    Scripts.execStorage("startup.tjs");
+    if (typeof global.kag == "void" || typeof kag.mainConductor == "void") {
+        throw new Exception("original scenario controller unavailable");
+    }
+    try { kag.saveSystemVariables = function() {}; } catch (e) {}
+    gcLoadPlaylist();
+    var gcScene = System.dataPath + "playlist.ks";
+    if (!Storages.isExistentStorage(gcScene)) {
+        throw new Exception("playlist.ks not found");
+    }
+    var first = [];
+    first.load("first.ks");
+    var boundary = first.find('[syshook name="first.init"]');
+    if (boundary === void || boundary < 0 || first[boundary] != '[syshook name="first.init"]') {
+        throw new Exception("original UI initialization entry not found");
+    }
+    tf.gcEntry = gcScene;
+    first.insert(boundary + 1, '[jump storage=&tf.gcEntry target=*entry]');
+    var bootstrap = System.dataPath + "play-bootstrap.ks";
+    first.save(bootstrap);
+    kag.mainConductor.loadScenario(bootstrap);
+    kag.mainConductor.start();
+} catch (e) {
+    gcFail(e.message);
+}

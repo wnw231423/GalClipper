@@ -1,10 +1,12 @@
-use crate::Language;
+use crate::adapter::IndexSummary;
+use crate::catalog::{CatalogEntry, CatalogWriter, Language, Position};
 use emote_psb::psb::read::PsbFile;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
-use std::io::{BufWriter, Cursor, Write};
+use std::io::Cursor;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -39,7 +41,7 @@ struct Translation {
     search_text: Option<String>,
 }
 
-fn write_script(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Error>> {
+fn write_script(path: &Path, writer: &mut CatalogWriter) -> Result<usize, Box<dyn Error>> {
     let mut psb = PsbFile::open(Cursor::new(fs::read(path)?))?;
     let script: Script = psb.deserialize_root()?;
     let mut slots = vec![Language::Japanese as usize];
@@ -54,7 +56,7 @@ fn write_script(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
     let mut count = 0;
     for segment in script.scenes {
         for (i, Line(speaker, translations)) in segment.texts.into_iter().enumerate() {
-            let speaker = speaker.as_deref().unwrap_or_default();
+            let canonical_speaker = speaker.as_deref().unwrap_or_default();
             if translations.len() > slots.len() {
                 return Err(format!("台词语言数超出声明，{} #{}", segment.label, i + 1).into());
             }
@@ -70,33 +72,31 @@ fn write_script(path: &Path, out: &mut impl Write) -> Result<usize, Box<dyn Erro
                     );
                 }
             }
-            if speaker.is_empty() && pairs.iter().all(|(name, _)| name.is_empty()) {
+            if canonical_speaker.is_empty() && pairs.iter().all(|(name, _)| name.is_empty()) {
                 continue;
             }
-            write!(
-                out,
-                "{}\t{}\t{}\t{}",
-                script.name,
-                segment.label,
-                i + 1,
-                speaker
-            )?;
-            for (name, text) in pairs {
-                let printable = text
-                    .replace("\\n", " ")
-                    .replace("\r\n", " ")
-                    .replace(['\n', '\r', '\t'], " ");
-                write!(out, "\t{name}\t{printable}")?;
-            }
-            writeln!(out)?;
+            let text_index =
+                NonZeroU32::new((i + 1) as u32).ok_or("台词索引溢出")?;
+            writer.write_entry(&CatalogEntry {
+                position: Position {
+                    storage: script.name.clone(),
+                    label: segment.label.clone(),
+                    text_index,
+                },
+                canonical_speaker,
+                translations: pairs,
+            })?;
             count += 1;
         }
     }
     Ok(count)
 }
 
-/// Builds the offline catalogue from the effective, installed SCN resources.
-pub fn build_index(dir: &Path, output: &Path) -> Result<(usize, usize), Box<dyn Error>> {
+/// Indexes all effective `.scn` files in `dir` into `writer`.
+pub fn index_scn_directory(
+    dir: &Path,
+    writer: &mut CatalogWriter,
+) -> Result<IndexSummary, Box<dyn Error>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -124,27 +124,14 @@ pub fn build_index(dir: &Path, output: &Path) -> Result<(usize, usize), Box<dyn 
     if files.is_empty() {
         return Err("目录中没有 .scn 剧情文件".into());
     }
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+
+    let mut lines = 0;
+    for path in &files {
+        lines +=
+            write_script(path, writer).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    let temporary = output.with_extension(format!("{}.tmp", std::process::id()));
-    let mut writer = BufWriter::new(fs::File::create_new(&temporary)?);
-    let result = (|| {
-        let mut count = 0;
-        for path in &files {
-            count +=
-                write_script(path, &mut writer).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        if count == 0 {
-            return Err("场景文件中没有角色台词".into());
-        }
-        writer.flush()?;
-        drop(writer);
-        fs::rename(&temporary, output)?;
-        Ok((files.len(), count))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    Ok(IndexSummary {
+        scripts: files.len(),
+        lines,
+    })
 }
