@@ -1,6 +1,6 @@
 use crate::adapter::{
-    PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome, PlaybackPlan,
-    PlaybackSession, TransitionConfig,
+    DisplayTarget, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
+    PlaybackPlan, PlaybackSession, RuntimeTuning, TransitionConfig,
 };
 use crate::catalog::Position;
 use std::env;
@@ -13,7 +13,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PLAY_RUNTIME_TJS: &str = include_str!("play-runtime.tjs");
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn find_exe_in_game_dir(dir: &Path) -> Option<PathBuf> {
     if !dir.join("data.xp3").is_file() {
@@ -119,7 +118,13 @@ pub fn generate_playlist_ks(positions: &[Position]) -> String {
          [sysinit]\r\n\
          [initscene msgmode]\r\n\
          [quickmenu fadein]\r\n\
-         [sysupdate]\r\n",
+         [sysupdate]\r\n\
+         [eval exp=\"gcPrepareWindowForSession()\"]\r\n\
+         [wait time=&tf.gcWindowWait cond=\"tf.gcWindowWait > 0\" canskip=false]\r\n\
+         [eval exp=\"gcApplyDisplayTarget()\"]\r\n\
+         [wait time=&tf.gcDisplayWait cond=\"tf.gcDisplayWait > 0\" canskip=false]\r\n\
+         [eval exp=\"gcWaitRecorderReady()\"]\r\n\
+         [waittrig name=\"gc_record_go\" cond=\"tf.gcRecordMode\" canskip=false]\r\n",
     );
     for idx in 0..positions.len() {
         let _ = write!(
@@ -155,12 +160,36 @@ pub fn encode_transition_tsv(transition: TransitionConfig) -> String {
     format!("{}\t{}\r\n", transition.kind.as_str(), transition.duration_ms)
 }
 
+/// Encodes target window display mode and resolution as a single tab-separated row for TJS.
+pub fn encode_display_tsv(display: DisplayTarget) -> String {
+    let (mode, width, height) = display.to_tsv_fields();
+    format!("{mode}\t{width}\t{height}\r\n")
+}
+
+/// Encodes runtime timing tuning constants as a single tab-separated row for TJS.
+pub fn encode_runtime_tsv(runtime: RuntimeTuning) -> String {
+    format!(
+        "{}\t{}\t{}\r\n",
+        runtime.recorder_ready_timeout_ms,
+        runtime.heartbeat_interval_ms,
+        runtime.window_settle_ms
+    )
+}
+
 /// Encodes text as UTF-16LE with BOM, as expected by Kirikiri KAG and TJS `Array.load`.
 pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
     std::iter::once(0xFEFFu16)
         .chain(text.encode_utf16())
         .flat_map(u16::to_le_bytes)
         .collect()
+}
+
+fn parse_tick_token(rest: &str) -> Option<u64> {
+    rest.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix("tick=")
+            .and_then(|v| v.parse::<u64>().ok())
+    })
 }
 
 /// Parses one line emitted by `play-runtime.tjs` into a generic [`PlaybackEvent`].
@@ -172,6 +201,17 @@ pub fn parse_runtime_event(
     if line == "entered" {
         return Ok(Some(PlaybackEvent::SessionStarted { pid }));
     }
+    if line == "window-ready" || line.starts_with("window-ready ") {
+        let game_tick_ms = line
+            .strip_prefix("window-ready")
+            .and_then(parse_tick_token);
+        return Ok(Some(PlaybackEvent::WindowReady { pid, game_tick_ms }));
+    }
+    if let Some(rest) = line.strip_prefix("record-ack")
+        && let Some(game_tick_ms) = parse_tick_token(rest)
+    {
+        return Ok(Some(PlaybackEvent::RecorderSynced { game_tick_ms }));
+    }
     if let Some(rest) = line.strip_prefix("playing=") {
         let index_str = rest.split_whitespace().next().unwrap_or("");
         let index: usize = index_str
@@ -180,17 +220,37 @@ pub fn parse_runtime_event(
         let item = items
             .get(index)
             .ok_or_else(|| format!("播放器返回了越界条目索引：{index}"))?;
+        let game_tick_ms = parse_tick_token(rest);
         return Ok(Some(PlaybackEvent::LineStarted {
             index,
             position: item.position.clone(),
+            game_tick_ms,
+        }));
+    }
+    if let Some(rest) = line.strip_prefix("line-ready=") {
+        let index_str = rest.split_whitespace().next().unwrap_or("");
+        let index: usize = index_str
+            .parse()
+            .map_err(|_| format!("无法解析就绪条目索引：{line}"))?;
+        if index >= items.len() {
+            return Err(format!("播放器返回了越界就绪条目索引：{index}"));
+        }
+        let game_tick_ms = parse_tick_token(rest);
+        return Ok(Some(PlaybackEvent::LineReady {
+            index,
+            game_tick_ms,
         }));
     }
     if let Some(rest) = line.strip_prefix("finished=") {
-        let index: usize = rest
-            .trim()
+        let index_str = rest.split_whitespace().next().unwrap_or("");
+        let index: usize = index_str
             .parse()
             .map_err(|_| format!("无法解析结束条目索引：{line}"))?;
-        return Ok(Some(PlaybackEvent::LineFinished { index }));
+        let game_tick_ms = parse_tick_token(rest);
+        return Ok(Some(PlaybackEvent::LineFinished {
+            index,
+            game_tick_ms,
+        }));
     }
     if line == "playback-completed" {
         return Ok(Some(PlaybackEvent::Completed));
@@ -335,9 +395,11 @@ fn seed_user_config_into_data_dir(game_dir: &Path, data_dir: &Path) {
 /// Active Kirikiri Z playback session for DRACU-RIOT!.
 pub struct KirikiriSession {
     child: Child,
+    data_dir: PathBuf,
     marker_path: PathBuf,
     active_path: PathBuf,
     items: Vec<PlaybackItem>,
+    startup_timeout: Duration,
 }
 
 impl KirikiriSession {
@@ -373,8 +435,22 @@ impl KirikiriSession {
             data_dir.join("transition.tsv"),
             encode_utf16le_bom(&encode_transition_tsv(plan.transition)),
         )?;
+        fs::write(
+            data_dir.join("display.tsv"),
+            encode_utf16le_bom(&encode_display_tsv(plan.display)),
+        )?;
+        fs::write(
+            data_dir.join("runtime.tsv"),
+            encode_utf16le_bom(&encode_runtime_tsv(plan.runtime)),
+        )?;
         if plan.mode == PlaybackMode::Automated {
             fs::write(data_dir.join("auto-mode"), b"1")?;
+        }
+        if let Some(rec) = plan.recording {
+            fs::write(
+                data_dir.join("record-mode"),
+                rec.post_line_wait_ms.to_string(),
+            )?;
         }
         let active_path = data_dir.join("active");
         fs::write(&active_path, b"active")?;
@@ -390,11 +466,14 @@ impl KirikiriSession {
             .stderr(fs::File::create(run_dir.join("stderr.log"))?)
             .spawn()?;
 
+        let marker_path = data_dir.join("entry.txt");
         Ok(Box::new(Self {
             child,
-            marker_path: data_dir.join("entry.txt"),
+            data_dir,
+            marker_path,
             active_path,
             items: plan.items.clone(),
+            startup_timeout: Duration::from_secs(plan.runtime.startup_timeout_secs),
         }))
     }
 
@@ -427,6 +506,9 @@ impl KirikiriSession {
                         self.terminate_child();
                         return Err(err);
                     }
+                    if matches!(event, PlaybackEvent::WindowReady { .. }) {
+                        fs::write(self.data_dir.join("record-go"), b"1")?;
+                    }
                     match event {
                         PlaybackEvent::Completed => return Ok(Some(PlaybackOutcome::Completed)),
                         PlaybackEvent::WindowClosed => {
@@ -450,7 +532,7 @@ impl PlaybackSession for KirikiriSession {
         mut self: Box<Self>,
         observer: &mut dyn PlaybackObserver,
     ) -> Result<PlaybackOutcome, Box<dyn Error>> {
-        let startup_deadline = Instant::now() + STARTUP_TIMEOUT;
+        let startup_deadline = Instant::now() + self.startup_timeout;
         let mut entered = false;
         let mut processed_lines = 0;
 
@@ -483,7 +565,7 @@ impl PlaybackSession for KirikiriSession {
                 break Err("游戏启动超时".into());
             }
 
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         };
 
         let _ = fs::remove_file(&self.active_path);

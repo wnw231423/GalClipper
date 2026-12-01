@@ -29,7 +29,9 @@ pub struct PlaybackItem {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum PlaybackMode {
     #[default]
     Interactive,
@@ -37,7 +39,9 @@ pub enum PlaybackMode {
 }
 
 /// Visual transition effect applied when switching between non-contiguous dialogue items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum TransitionKind {
     #[default]
     Crossfade,
@@ -81,7 +85,7 @@ impl FromStr for TransitionKind {
 }
 
 /// Transition effect and duration configuration for switching between playlist items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransitionConfig {
     pub kind: TransitionKind,
     pub duration_ms: u32,
@@ -119,6 +123,160 @@ impl Default for TransitionConfig {
     }
 }
 
+/// Target window display mode and resolution during playback/recording.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum DisplayTarget {
+    #[default]
+    Default,
+    BorderlessFullscreen,
+    Size {
+        width: u32,
+        height: u32,
+    },
+}
+
+impl DisplayTarget {
+    pub const MIN_WIDTH: u32 = 320;
+    pub const MIN_HEIGHT: u32 = 240;
+    pub const MAX_WIDTH: u32 = 7680;
+    pub const MAX_HEIGHT: u32 = 4320;
+
+    /// Validates and constructs an explicit pixel-size target.
+    pub fn size(width: u32, height: u32) -> Result<Self, String> {
+        if !(Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&width)
+            || !(Self::MIN_HEIGHT..=Self::MAX_HEIGHT).contains(&height)
+        {
+            return Err(format!(
+                "窗口尺寸 {width}x{height} 超出支持范围（宽度 {}-{}，高度 {}-{}）",
+                Self::MIN_WIDTH,
+                Self::MAX_WIDTH,
+                Self::MIN_HEIGHT,
+                Self::MAX_HEIGHT
+            ));
+        }
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(format!(
+                "窗口宽高必须为偶数以兼容视频编码：{width}x{height}"
+            ));
+        }
+        Ok(Self::Size { width, height })
+    }
+
+    /// Validates this display target (e.g., when deserialized directly).
+    pub fn validate(self) -> Result<(), String> {
+        if let Self::Size { width, height } = self {
+            Self::size(width, height)?;
+        }
+        Ok(())
+    }
+
+    /// Encodes this target as `(mode, width, height)` fields for adapter runtime files.
+    pub fn to_tsv_fields(self) -> (&'static str, u32, u32) {
+        match self {
+            Self::Default => ("default", 0, 0),
+            Self::BorderlessFullscreen => ("fullscreen", 0, 0),
+            Self::Size { width, height } => ("size", width, height),
+        }
+    }
+}
+
+impl fmt::Display for DisplayTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("default"),
+            Self::BorderlessFullscreen => f.write_str("fullscreen"),
+            Self::Size { width, height } => write!(f, "{width}x{height}"),
+        }
+    }
+}
+
+impl FromStr for DisplayTarget {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let normalized = value.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "default" | "auto" | "window" => Ok(Self::Default),
+            "fullscreen" | "borderless" | "full" => Ok(Self::BorderlessFullscreen),
+            "720p" => Self::size(1280, 720),
+            "900p" => Self::size(1600, 900),
+            "1080p" | "fhd" => Self::size(1920, 1080),
+            "1440p" | "2k" | "qhd" => Self::size(2560, 1440),
+            "2160p" | "4k" | "uhd" => Self::size(3840, 2160),
+            _ => {
+                let raw = value.trim();
+                let sep = ['x', 'X', '×'];
+                let parts: Vec<&str> = raw.split(|c| sep.contains(&c)).collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "未知窗口尺寸 {value}，可使用 default、fullscreen、720p/1080p/1440p/2160p 或 宽x高（如 1920x1080）"
+                    ));
+                }
+                let width = parts[0]
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("无效窗口宽度：{value}"))?;
+                let height = parts[1]
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("无效窗口高度：{value}"))?;
+                Self::size(width, height)
+            }
+        }
+    }
+}
+
+/// Recording parameters passed to a [`GameAdapter`] when recording is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecordingHint {
+    pub post_line_wait_ms: u32,
+}
+
+impl RecordingHint {
+    pub const DEFAULT_POST_LINE_WAIT_MS: u32 = 600;
+    pub const MAX_POST_LINE_WAIT_MS: u32 = 5_000;
+}
+
+impl Default for RecordingHint {
+    fn default() -> Self {
+        Self {
+            post_line_wait_ms: Self::DEFAULT_POST_LINE_WAIT_MS,
+        }
+    }
+}
+
+/// Runtime timing constants passed to an adapter session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeTuning {
+    pub startup_timeout_secs: u64,
+    pub recorder_ready_timeout_ms: u32,
+    pub window_settle_ms: u32,
+    pub heartbeat_interval_ms: u32,
+}
+
+impl Default for RuntimeTuning {
+    fn default() -> Self {
+        Self {
+            startup_timeout_secs: 60,
+            recorder_ready_timeout_ms: 20_000,
+            window_settle_ms: 250,
+            heartbeat_interval_ms: 40,
+        }
+    }
+}
+
+/// Playback configuration passed to [`crate::workflow::play_items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlaybackOptions {
+    pub mode: PlaybackMode,
+    pub transition: TransitionConfig,
+    pub display: DisplayTarget,
+    pub recording: Option<RecordingHint>,
+    pub runtime: RuntimeTuning,
+}
+
 /// Generic playback plan passed to a [`GameAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackPlan {
@@ -126,14 +284,37 @@ pub struct PlaybackPlan {
     pub items: Vec<PlaybackItem>,
     pub mode: PlaybackMode,
     pub transition: TransitionConfig,
+    pub display: DisplayTarget,
+    pub recording: Option<RecordingHint>,
+    pub runtime: RuntimeTuning,
 }
 
 /// Lifecycle events emitted by a running [`PlaybackSession`] for observers/recorders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackEvent {
-    SessionStarted { pid: Option<u32> },
-    LineStarted { index: usize, position: Position },
-    LineFinished { index: usize },
+    SessionStarted {
+        pid: Option<u32>,
+    },
+    WindowReady {
+        pid: Option<u32>,
+        game_tick_ms: Option<u64>,
+    },
+    RecorderSynced {
+        game_tick_ms: u64,
+    },
+    LineStarted {
+        index: usize,
+        position: Position,
+        game_tick_ms: Option<u64>,
+    },
+    LineReady {
+        index: usize,
+        game_tick_ms: Option<u64>,
+    },
+    LineFinished {
+        index: usize,
+        game_tick_ms: Option<u64>,
+    },
     Completed,
     WindowClosed,
 }

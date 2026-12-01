@@ -20,6 +20,24 @@ var gcTransStartTick = 0;
 var gcWaitStartTick = 0;
 var gcContinuousRegistered = false;
 
+// Recording handshake & boundary state
+var gcRecordMode = false;
+var gcRecordPostWaitMs = 600;
+var gcRecordPollTimer = void;
+var gcRecordHeartbeatTimer = void;
+var gcRecordWaitStart = 0;
+var gcWaitingLineReady = false;
+var gcLineReadyStartTick = 0;
+var gcLineReadyEmitted = false;
+
+// Display & runtime tuning state
+var gcDisplayMode = "default";
+var gcDisplayWidth = 0;
+var gcDisplayHeight = 0;
+var gcRecorderReadyTimeoutMs = 20000;
+var gcHeartbeatIntervalMs = 40;
+var gcWindowSettleMs = 250;
+
 function gcNote(value) {
     gcReport.add(value);
     gcReport.save(System.dataPath + "entry.txt");
@@ -56,23 +74,61 @@ function gcLoadPlaylist() {
     }
 }
 
-function gcLoadTransition() {
-    var path = System.dataPath + "transition.tsv";
-    if (!Storages.isExistentStorage(path)) return;
+function gcReadFirstTsvRow(filename) {
+    var path = System.dataPath + filename;
+    if (!Storages.isExistentStorage(path)) return void;
     var lines = [];
     lines.load(path);
     for (var i = 0; i < lines.count; i++) {
         var line = lines[i];
         if (line === void || line == "") continue;
-        var cols = line.split("\t");
-        if (cols.count >= 1 && cols[0] != "") {
-            gcTransMode = cols[0];
-        }
-        if (cols.count >= 2 && cols[1] != "") {
-            var dur = +cols[1];
-            gcTransDuration = dur >= 0 ? dur : 0;
-        }
-        break;
+        return line.split("\t");
+    }
+    return void;
+}
+
+function gcLoadTransition() {
+    var cols = gcReadFirstTsvRow("transition.tsv");
+    if (cols === void) return;
+    if (cols.count >= 1 && cols[0] != "") {
+        gcTransMode = cols[0];
+    }
+    if (cols.count >= 2 && cols[1] != "") {
+        var dur = +cols[1];
+        gcTransDuration = dur >= 0 ? dur : 0;
+    }
+}
+
+function gcLoadDisplayTarget() {
+    var cols = gcReadFirstTsvRow("display.tsv");
+    if (cols === void) return;
+    if (cols.count >= 1 && cols[0] != "") {
+        gcDisplayMode = cols[0];
+    }
+    if (cols.count >= 2 && cols[1] != "") {
+        var w = +cols[1];
+        gcDisplayWidth = w > 0 ? w : 0;
+    }
+    if (cols.count >= 3 && cols[2] != "") {
+        var h = +cols[2];
+        gcDisplayHeight = h > 0 ? h : 0;
+    }
+}
+
+function gcLoadRuntimeConfig() {
+    var cols = gcReadFirstTsvRow("runtime.tsv");
+    if (cols === void) return;
+    if (cols.count >= 1 && cols[0] != "") {
+        var ready = +cols[0];
+        if (ready >= 1000) gcRecorderReadyTimeoutMs = ready;
+    }
+    if (cols.count >= 2 && cols[1] != "") {
+        var hb = +cols[1];
+        if (hb >= 10) gcHeartbeatIntervalMs = hb;
+    }
+    if (cols.count >= 3 && cols[2] != "") {
+        var settle = +cols[2];
+        if (settle >= 0) gcWindowSettleMs = settle;
     }
 }
 
@@ -121,6 +177,21 @@ function gcUnregisterContinuous() {
 
 function gcCleanupTransition() {
     gcUnregisterContinuous();
+    gcWaitingLineReady = false;
+    if (gcRecordPollTimer !== void) {
+        try {
+            gcRecordPollTimer.enabled = false;
+            invalidate gcRecordPollTimer;
+        } catch (e) {}
+        gcRecordPollTimer = void;
+    }
+    if (gcRecordHeartbeatTimer !== void) {
+        try {
+            gcRecordHeartbeatTimer.enabled = false;
+            invalidate gcRecordHeartbeatTimer;
+        } catch (e) {}
+        gcRecordHeartbeatTimer = void;
+    }
     if (gcOverlay !== void) {
         try {
             gcOverlay.visible = false;
@@ -184,19 +255,38 @@ function gcIsNewSceneReady(elapsed) {
 }
 
 function gcStartRevealWait() {
-    if (gcTransPhase != "holding" && gcTransPhase != "fade_out") return;
-    if (gcTransMode == "fade" && gcTransDuration > 0) {
-        gcOverlay.visible = false;
-        gcBlack.opacity = 255;
-        gcBlack.visible = true;
+    if (gcTransPhase == "holding" || gcTransPhase == "fade_out") {
+        if (gcTransMode == "fade" && gcTransDuration > 0) {
+            gcOverlay.visible = false;
+            gcBlack.opacity = 255;
+            gcBlack.visible = true;
+        }
+        gcTransPhase = "waiting_ready";
+        gcWaitStartTick = System.getTickCount();
+        gcRegisterContinuous();
+    } else if (gcRecordMode) {
+        gcWaitingLineReady = true;
+        gcLineReadyStartTick = System.getTickCount();
+        gcRegisterContinuous();
     }
-    gcTransPhase = "waiting_ready";
-    gcWaitStartTick = System.getTickCount();
-    gcRegisterContinuous();
 }
 
 function gcOnTransitionTick(tick) {
     try {
+        if (gcWaitingLineReady) {
+            var readyElapsed = tick - gcLineReadyStartTick;
+            if (gcIsNewSceneReady(readyElapsed) || readyElapsed >= 1500) {
+                gcWaitingLineReady = false;
+                if (!gcLineReadyEmitted) {
+                    gcLineReadyEmitted = true;
+                    gcNote("line-ready=" + gcCurrentIndex + " tick=" + tick);
+                }
+                if (gcTransPhase == "idle") {
+                    gcUnregisterContinuous();
+                }
+            }
+            if (gcTransPhase == "idle") return;
+        }
         if (gcTransPhase == "fade_out") {
             var half = gcTransDuration / 2.0;
             var elapsed = tick - gcTransStartTick;
@@ -213,6 +303,10 @@ function gcOnTransitionTick(tick) {
         } else if (gcTransPhase == "waiting_ready") {
             var elapsed = tick - gcWaitStartTick;
             if (gcIsNewSceneReady(elapsed) || elapsed >= 1500) {
+                if (!gcLineReadyEmitted) {
+                    gcLineReadyEmitted = true;
+                    gcNote("line-ready=" + gcCurrentIndex + " tick=" + tick);
+                }
                 if (gcTransMode == "none" || gcTransDuration <= 0) {
                     gcOverlay.visible = false;
                     gcBlack.visible = false;
@@ -262,7 +356,162 @@ function gcOnTransitionTick(tick) {
     }
 }
 
+function gcLoadRecordMode() {
+    var path = System.dataPath + "record-mode";
+    if (!Storages.isExistentStorage(path)) return;
+    gcRecordMode = true;
+    try {
+        var lines = [];
+        lines.load(path);
+        for (var i = 0; i < lines.count; i++) {
+            var line = lines[i];
+            if (line === void || line == "") continue;
+            var v = +line;
+            if (v >= 0) gcRecordPostWaitMs = v;
+            break;
+        }
+    } catch (e) {}
+    try { kag.autoModePageWait = gcRecordPostWaitMs; } catch (e) {}
+}
+
+function gcRecordHeartbeat() {
+    try {
+        if (typeof global.kag != "void" && kag.primaryLayer !== void) {
+            kag.primaryLayer.update(0, 0, 1, 1);
+        }
+    } catch (e) {}
+}
+
+function gcPollRecordGo() {
+    try {
+        gcRecordHeartbeat();
+        if (Storages.isExistentStorageNoSearchNoNormalize(System.dataPath + "record-go")) {
+            if (gcRecordPollTimer !== void) {
+                gcRecordPollTimer.enabled = false;
+                invalidate gcRecordPollTimer;
+                gcRecordPollTimer = void;
+            }
+            gcNote("record-ack tick=" + System.getTickCount());
+            kag.trigger("gc_record_go");
+        } else if (System.getTickCount() - gcRecordWaitStart >= gcRecorderReadyTimeoutMs) {
+            if (gcRecordPollTimer !== void) {
+                gcRecordPollTimer.enabled = false;
+                invalidate gcRecordPollTimer;
+                gcRecordPollTimer = void;
+            }
+            gcFail("recorder ready timeout");
+        }
+    } catch (e) {
+        gcFail("record-poll: " + e.message);
+    }
+}
+
+function gcPrepareWindowForSession() {
+    tf.gcWindowWait = 0;
+    if (!gcRecordMode && gcDisplayMode == "default") return;
+    try {
+        if (!kag.visible) kag.visible = true;
+        if (kag.fullScreen) {
+            if (typeof kag.onWindowedMenuItemClick == "Object") {
+                kag.onWindowedMenuItemClick(kag);
+            }
+            if (kag.fullScreen) {
+                kag.fullScreen = false;
+            }
+            tf.gcWindowWait = gcWindowSettleMs;
+        }
+    } catch (e) {}
+}
+
+function gcApplyBorderlessRect(targetW, targetH, scW, sw, sh) {
+    kag.borderStyle = (typeof global.bsNone != "void") ? bsNone : 0;
+    kag.setZoom(targetW, scW);
+    kag.setInnerSize(targetW, targetH);
+    kag.setPos((int)((sw - targetW) / 2), (int)((sh - targetH) / 2));
+}
+
+function gcApplyDisplayTarget() {
+    tf.gcDisplayWait = 0;
+    if (gcDisplayMode == "default") return;
+    try {
+        var sw = System.screenWidth > 0 ? System.screenWidth : 1920;
+        var sh = System.screenHeight > 0 ? System.screenHeight : 1080;
+        var dw = System.desktopWidth > 0 ? System.desktopWidth : sw;
+        var dh = System.desktopHeight > 0 ? System.desktopHeight : sh;
+        var dl = System.desktopLeft;
+        var dt = System.desktopTop;
+        var scW = kag.scWidth > 0 ? kag.scWidth : 2560;
+        var scH = kag.scHeight > 0 ? kag.scHeight : 1440;
+
+        if (gcDisplayMode == "fullscreen") {
+            var fitW = sw;
+            var fitH = (int)(fitW * scH / scW);
+            if (fitH > sh) {
+                fitH = sh;
+                fitW = (int)(fitH * scW / scH);
+            }
+            fitW -= (fitW % 2);
+            fitH -= (fitH % 2);
+            if (fitW < 2) fitW = 2;
+            if (fitH < 2) fitH = 2;
+            gcApplyBorderlessRect(fitW, fitH, scW, sw, sh);
+            tf.gcDisplayWait = gcWindowSettleMs;
+        } else if (gcDisplayMode == "size" && gcDisplayWidth > 0 && gcDisplayHeight > 0) {
+            var winW = gcDisplayWidth;
+            var winH = gcDisplayHeight;
+            if (winW > sw || winH > sh) {
+                var sx = (real)sw / (real)winW;
+                var sy = (real)sh / (real)winH;
+                var s = sx < sy ? sx : sy;
+                winW = (int)(winW * s);
+                winH = (int)(winH * s);
+                winW -= (winW % 2);
+                winH -= (winH % 2);
+                if (winW < 2) winW = 2;
+                if (winH < 2) winH = 2;
+            }
+            if (winW + 16 >= dw || winH + 40 >= dh) {
+                gcApplyBorderlessRect(winW, winH, scW, sw, sh);
+            } else {
+                var border = (typeof global.bsSizeable != "void") ? bsSizeable : 2;
+                var noneBorder = (typeof global.bsNone != "void") ? bsNone : 0;
+                if (kag.borderStyle == noneBorder) {
+                    kag.borderStyle = border;
+                }
+                kag.setZoom(winW, scW);
+                kag.setInnerSize(winW, winH);
+                kag.setPos(dl + (int)((dw - kag.width) / 2), dt + (int)((dh - kag.height) / 2));
+            }
+            tf.gcDisplayWait = gcWindowSettleMs;
+        }
+        gcNote("display-applied mode=" + gcDisplayMode + " inner=" + kag.innerWidth + "x" + kag.innerHeight + " border=" + kag.borderStyle);
+    } catch (e) {
+        gcFail("display-target: " + e.message);
+    }
+}
+
+function gcWaitRecorderReady() {
+    if (!gcRecordMode) {
+        tf.gcRecordMode = false;
+        return;
+    }
+    try {
+        if (!kag.visible) kag.visible = true;
+    } catch (e) {}
+    tf.gcRecordMode = true;
+    gcRecordWaitStart = System.getTickCount();
+    gcNote("window-ready tick=" + gcRecordWaitStart);
+    gcRecordHeartbeat();
+    gcRecordHeartbeatTimer = new Timer(global, "gcRecordHeartbeat");
+    gcRecordHeartbeatTimer.interval = gcHeartbeatIntervalMs;
+    gcRecordHeartbeatTimer.enabled = true;
+    gcRecordPollTimer = new Timer(global, "gcPollRecordGo");
+    gcRecordPollTimer.interval = 15;
+    gcRecordPollTimer.enabled = true;
+}
+
 function gcInitPlayback() {
+    gcLoadRecordMode();
     gcNote("playback-init count=" + gcItems.count + " transition=" + gcTransMode + ":" + gcTransDuration);
     if (Storages.isExistentStorage(System.dataPath + "auto-mode")) {
         gcAutoEnabled = true;
@@ -290,9 +539,15 @@ function gcEnsurePlayerHook() {
         gcOrigPlay = p.play;
         p.play = function() {
             if (gcActive && gcTargetReached) {
+                var nowTick = System.getTickCount();
                 gcAutoEnabled = (typeof kag.autoMode != "undefined" && kag.autoMode);
                 gcActive = false;
-                gcNote("finished=" + gcCurrentIndex);
+                gcWaitingLineReady = false;
+                if (!gcLineReadyEmitted) {
+                    gcLineReadyEmitted = true;
+                    gcNote("line-ready=" + gcCurrentIndex + " tick=" + nowTick);
+                }
+                gcNote("finished=" + gcCurrentIndex + " tick=" + nowTick);
                 if (gcCurrentIndex + 1 < gcItems.count) {
                     gcCaptureCurrentFrame();
                 }
@@ -301,12 +556,14 @@ function gcEnsurePlayerHook() {
             var r = gcOrigPlay();
             if (gcActive && this.curTextId == gcTargetIdx) {
                 gcTargetReached = true;
+                gcLineReadyEmitted = false;
                 gcNote(
                     "playing=" + gcCurrentIndex
                     + " storage=" + this.curStorage
                     + " label=" + this.curLabel
                     + " textId=" + this.curTextId
                     + " line=" + this.curLine
+                    + " tick=" + System.getTickCount()
                 );
                 gcStartRevealWait();
             }
@@ -323,6 +580,8 @@ function gcPrepareItem(index) {
         gcCurrentIndex = index;
         gcTargetIdx = gcItems[index]["idx"];
         gcTargetReached = false;
+        gcLineReadyEmitted = false;
+        gcWaitingLineReady = false;
         gcActive = false;
         tf.start_storage = gcItems[index]["storage"];
         gcBeginFadeOutIfNeeded();
@@ -344,6 +603,9 @@ function gcSeekItem(index) {
 
 function gcRestoreMode() {
     try {
+        if (gcRecordMode) {
+            kag.autoModePageWait = gcRecordPostWaitMs;
+        }
         if (gcAutoEnabled) {
             if (typeof kag.enterAutoMode == "Object" && !kag.autoMode) {
                 kag.enterAutoMode();
@@ -376,6 +638,8 @@ try {
     try { kag.saveSystemVariables = function() {}; } catch (e) {}
     gcLoadPlaylist();
     gcLoadTransition();
+    gcLoadDisplayTarget();
+    gcLoadRuntimeConfig();
     var gcScene = System.dataPath + "playlist.ks";
     if (!Storages.isExistentStorage(gcScene)) {
         throw new Exception("playlist.ks not found");

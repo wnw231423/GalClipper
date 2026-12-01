@@ -1,8 +1,9 @@
 use crate::adapter::{
-    GameAdapter, IndexSummary, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
-    PlaybackPlan, TransitionConfig,
+    GameAdapter, IndexSummary, PlaybackItem, PlaybackObserver, PlaybackOptions, PlaybackOutcome,
+    PlaybackPlan,
 };
 use crate::catalog::CatalogWriter;
+use crate::config;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -11,6 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the default configuration file path (`GALC_CONFIG` overrides default).
+pub fn config_path() -> Result<PathBuf, String> {
+    config::default_config_path()
+}
 
 /// Returns the catalog file path for the given adapter (`GALC_CATALOG` overrides default).
 pub fn catalog_path_for(adapter: &dyn GameAdapter) -> Result<PathBuf, String> {
@@ -55,8 +61,7 @@ pub fn play_items(
     adapter: &dyn GameAdapter,
     explicit_game: Option<&Path>,
     items: Vec<PlaybackItem>,
-    mode: PlaybackMode,
-    transition: TransitionConfig,
+    options: PlaybackOptions,
     observer: &mut dyn PlaybackObserver,
 ) -> Result<PlaybackOutcome, Box<dyn Error>> {
     if items.is_empty() {
@@ -75,8 +80,11 @@ pub fn play_items(
     let plan = PlaybackPlan {
         executable,
         items,
-        mode,
-        transition,
+        mode: options.mode,
+        transition: options.transition,
+        display: options.display,
+        recording: options.recording,
+        runtime: options.runtime,
     };
 
     let result = (|| {

@@ -1,13 +1,19 @@
 use galclipper::dracuriot::play::{
-    encode_playlist_tsv, encode_transition_tsv, encode_utf16le_bom, generate_playlist_ks,
-    parse_runtime_event, parse_steam_autocloud_account_id, resolve_game_executable,
-    seed_isolated_save_data,
+    encode_display_tsv, encode_playlist_tsv, encode_runtime_tsv, encode_transition_tsv,
+    encode_utf16le_bom, generate_playlist_ks, parse_runtime_event, parse_steam_autocloud_account_id,
+    resolve_game_executable, seed_isolated_save_data,
+};
+use galclipper::recorder::{
+    clip_filename, compute_export_scale_filter, format_manifest_json,
+    wasapi_loopback::{WasapiLoopbackCapture, compute_silence_frames_to_pad},
+    win32_window::{ClientCrop, compute_client_crop, compute_crop_from_rects, find_window_for_pid},
 };
 use galclipper::{
-    CatalogEntry, CatalogWriter, GameAdapter, GameDescriptor, GameRegistry, IndexSummary,
-    Language, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
-    PlaybackPlan, PlaybackSession, Position, TransitionConfig, TransitionKind, parse_selection,
-    search, select_positions, workflow,
+    AppConfig, CatalogEntry, CatalogWriter, ClipRecord, DisplayTarget, GameAdapter, GameDescriptor,
+    GameRegistry, IndexSummary, Language, PlaybackEvent, PlaybackItem, PlaybackMode,
+    PlaybackObserver, PlaybackOptions, PlaybackOutcome, PlaybackPlan, PlaybackSession, Position,
+    RecorderOptions, RecordingHint, RuntimeTuning, TransitionConfig, TransitionKind,
+    dracuriot::DracuRiotAdapter, parse_selection, search, select_positions, workflow,
 };
 use std::error::Error;
 use std::fs;
@@ -15,7 +21,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LINES: &str = "a.ks\t*intro\t8\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好\t美羽\t早安\n\
                      b.ks\t*other\t1\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好2\t美羽\t早安\n\
@@ -88,6 +94,9 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
     assert!(ks.contains("[sysinit]\r\n"));
     assert!(ks.contains("[quickmenu fadein]\r\n"));
     assert!(ks.contains("[sysupdate]\r\n"));
+    assert!(ks.contains("[eval exp=\"gcPrepareWindowForSession()\"]\r\n"));
+    assert!(ks.contains("[eval exp=\"gcApplyDisplayTarget()\"]\r\n"));
+    assert!(ks.contains("[eval exp=\"gcWaitRecorderReady()\"]\r\n"));
     assert!(ks.contains("*item_0\r\n[eval exp=\"gcPrepareItem(0)\"]\r\n"));
     assert!(ks.contains("[wait time=&tf.gcFadeWait cond=\"tf.gcFadeWait > 0\" canskip=false]\r\n"));
     assert!(ks.contains("*item_1\r\n[eval exp=\"gcPrepareItem(1)\"]\r\n"));
@@ -103,6 +112,24 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
     assert_eq!(
         encode_transition_tsv(TransitionConfig::new(TransitionKind::Wipe, Some(500)).unwrap()),
         "wipe\t500\r\n"
+    );
+    assert_eq!(encode_display_tsv(DisplayTarget::Default), "default\t0\t0\r\n");
+    assert_eq!(
+        encode_display_tsv(DisplayTarget::BorderlessFullscreen),
+        "fullscreen\t0\t0\r\n"
+    );
+    assert_eq!(
+        encode_display_tsv(DisplayTarget::size(1920, 1080).unwrap()),
+        "size\t1920\t1080\r\n"
+    );
+    assert_eq!(
+        encode_runtime_tsv(RuntimeTuning {
+            startup_timeout_secs: 90,
+            recorder_ready_timeout_ms: 15_000,
+            window_settle_ms: 300,
+            heartbeat_interval_ms: 33,
+        }),
+        "15000\t33\t300\r\n"
     );
 
     let encoded = encode_utf16le_bom(&tsv);
@@ -278,11 +305,15 @@ impl PlaybackSession for MockSession {
             observer.on_event(&PlaybackEvent::LineStarted {
                 index,
                 position: item.position.clone(),
+                game_tick_ms: Some(100),
             })?;
             if self.fail {
                 return Err("mock playback error".into());
             }
-            observer.on_event(&PlaybackEvent::LineFinished { index })?;
+            observer.on_event(&PlaybackEvent::LineFinished {
+                index,
+                game_tick_ms: Some(500),
+            })?;
         }
         observer.on_event(&PlaybackEvent::Completed)?;
         Ok(PlaybackOutcome::Completed)
@@ -385,13 +416,28 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         text: hits[0].text.to_owned(),
     }];
     let custom_transition = TransitionConfig::new(TransitionKind::Fade, Some(650)).unwrap();
+    let rec_hint = Some(RecordingHint {
+        post_line_wait_ms: 450,
+    });
+    let custom_display = DisplayTarget::size(1920, 1080).unwrap();
+    let custom_runtime = RuntimeTuning {
+        startup_timeout_secs: 45,
+        recorder_ready_timeout_ms: 15_000,
+        window_settle_ms: 300,
+        heartbeat_interval_ms: 25,
+    };
     let mut observer = RecordingObserver::default();
     let outcome = workflow::play_items(
         &adapter,
         Some(&dir),
         items.clone(),
-        PlaybackMode::Automated,
-        custom_transition,
+        PlaybackOptions {
+            mode: PlaybackMode::Automated,
+            transition: custom_transition,
+            display: custom_display,
+            recording: rec_hint,
+            runtime: custom_runtime,
+        },
         &mut observer,
     )
     .unwrap();
@@ -399,6 +445,9 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
     let recorded_plan = last_plan.lock().unwrap().clone().unwrap();
     assert_eq!(recorded_plan.mode, PlaybackMode::Automated);
     assert_eq!(recorded_plan.transition, custom_transition);
+    assert_eq!(recorded_plan.display, custom_display);
+    assert_eq!(recorded_plan.recording, rec_hint);
+    assert_eq!(recorded_plan.runtime, custom_runtime);
     assert_eq!(
         observer.events,
         vec![
@@ -406,8 +455,12 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
             PlaybackEvent::LineStarted {
                 index: 0,
                 position: hits[0].position.clone(),
+                game_tick_ms: Some(100),
             },
-            PlaybackEvent::LineFinished { index: 0 },
+            PlaybackEvent::LineFinished {
+                index: 0,
+                game_tick_ms: Some(500),
+            },
             PlaybackEvent::Completed,
         ]
     );
@@ -424,8 +477,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         &adapter,
         Some(&dir),
         items.clone(),
-        PlaybackMode::Interactive,
-        TransitionConfig::default(),
+        PlaybackOptions::default(),
         &mut failing_observer,
     )
     .unwrap_err();
@@ -449,8 +501,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         &failing_adapter,
         Some(&dir),
         items,
-        PlaybackMode::Interactive,
-        TransitionConfig::default(),
+        PlaybackOptions::default(),
         &mut RecordingObserver::default(),
     )
     .unwrap_err();
@@ -497,15 +548,26 @@ fn parses_transition_kinds_and_validates_durations() {
 #[test]
 fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     let bin = env!("CARGO_BIN_EXE_galc");
+    let dir = unique_temp_dir("galc-cli-config-test");
+    let cfg_path = dir.join("config.toml");
 
-    let help = Command::new(bin).arg("--help").output().unwrap();
+    let help = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .arg("--help")
+        .output()
+        .unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("--auto"));
     assert!(help_text.contains("--transition"));
     assert!(help_text.contains("--transition-ms"));
+    assert!(help_text.contains("--size"));
+    assert!(help_text.contains("--fullscreen"));
+    assert!(help_text.contains("--config"));
+    assert!(help_text.contains("galc config"));
 
     let auto_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
         .args(["search", "美羽", "早上好", "--no-play", "--auto"])
         .output()
         .unwrap();
@@ -513,6 +575,7 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     assert!(String::from_utf8_lossy(&auto_conflict.stderr).contains("--no-play 不能与 --auto 同时使用"));
 
     let trans_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
         .args(["search", "美羽", "早上好", "--no-play", "--transition", "fade"])
         .output()
         .unwrap();
@@ -520,6 +583,7 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     assert!(String::from_utf8_lossy(&trans_conflict.stderr).contains("--no-play 不能与转场参数同时使用"));
 
     let bad_kind = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
         .args(["search", "美羽", "早上好", "--transition", "unknown"])
         .output()
         .unwrap();
@@ -527,11 +591,101 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     assert!(String::from_utf8_lossy(&bad_kind.stderr).contains("未知转场效果"));
 
     let bad_ms = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
         .args(["search", "美羽", "早上好", "--transition-ms", "15000"])
         .output()
         .unwrap();
     assert!(!bad_ms.status.success());
     assert!(String::from_utf8_lossy(&bad_ms.stderr).contains("转场耗时不能超过"));
+
+    assert!(help_text.contains("--record"));
+    assert!(help_text.contains("--fps"));
+    assert!(help_text.contains("--post-wait"));
+
+    let rec_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--no-play", "--record", "out"])
+        .output()
+        .unwrap();
+    assert!(!rec_conflict.status.success());
+    assert!(String::from_utf8_lossy(&rec_conflict.stderr).contains("--no-play 不能与录制参数同时使用"));
+
+    let fps_without_rec = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--fps", "30"])
+        .output()
+        .unwrap();
+    assert!(!fps_without_rec.status.success());
+    assert!(String::from_utf8_lossy(&fps_without_rec.stderr).contains("仅在指定 --record 时有效"));
+
+    let bad_fps = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--record", "out", "--fps", "120"])
+        .output()
+        .unwrap();
+    assert!(!bad_fps.status.success());
+    assert!(String::from_utf8_lossy(&bad_fps.stderr).contains("帧率超出范围"));
+
+    let size_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--size", "1080p", "--fullscreen"])
+        .output()
+        .unwrap();
+    assert!(!size_conflict.status.success());
+    assert!(String::from_utf8_lossy(&size_conflict.stderr).contains("--fullscreen 不能与 --size 同时使用"));
+
+    let size_no_play = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--no-play", "--size", "1080p"])
+        .output()
+        .unwrap();
+    assert!(!size_no_play.status.success());
+    assert!(String::from_utf8_lossy(&size_no_play.stderr).contains("--no-play 不能与窗口尺寸参数同时使用"));
+
+    let bad_size = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--size", "1921x1080"])
+        .output()
+        .unwrap();
+    assert!(!bad_size.status.success());
+    assert!(String::from_utf8_lossy(&bad_size.stderr).contains("必须为偶数"));
+
+    // Config subcommands with isolated GALC_CONFIG.
+    let path_out = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+    assert!(path_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&path_out.stdout).trim(), cfg_path.display().to_string());
+
+    let init_out = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["config", "init"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    assert!(cfg_path.is_file());
+
+    let init_dup = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["config", "init"])
+        .output()
+        .unwrap();
+    assert!(!init_dup.status.success());
+    assert!(String::from_utf8_lossy(&init_dup.stderr).contains("--force"));
+
+    let show_out = Command::new(bin)
+        .args(["config", "show", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_text = String::from_utf8_lossy(&show_out.stdout);
+    assert!(show_text.contains("已存在"));
+    assert!(show_text.contains("[recording]"));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -551,19 +705,48 @@ fn parses_dracuriot_runtime_event_lines() {
         Some(PlaybackEvent::SessionStarted { pid: Some(99) })
     );
     assert_eq!(
+        parse_runtime_event("window-ready tick=12345", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::WindowReady {
+            pid: Some(99),
+            game_tick_ms: Some(12345),
+        })
+    );
+    assert_eq!(
+        parse_runtime_event("record-ack tick=12400", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::RecorderSynced {
+            game_tick_ms: 12400,
+        })
+    );
+    assert_eq!(
         parse_runtime_event("playback-init count=1", Some(99), &items).unwrap(),
         None
     );
     assert_eq!(
-        parse_runtime_event("playing=0 storage=a.ks label=*dummy1 textId=8 line=50", Some(99), &items).unwrap(),
+        parse_runtime_event(
+            "playing=0 storage=a.ks label=*dummy1 textId=8 line=50 tick=12500",
+            Some(99),
+            &items
+        )
+        .unwrap(),
         Some(PlaybackEvent::LineStarted {
             index: 0,
             position: items[0].position.clone(),
+            game_tick_ms: Some(12500),
         })
     );
     assert_eq!(
-        parse_runtime_event("finished=0", Some(99), &items).unwrap(),
-        Some(PlaybackEvent::LineFinished { index: 0 })
+        parse_runtime_event("line-ready=0 tick=12625", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::LineReady {
+            index: 0,
+            game_tick_ms: Some(12625),
+        })
+    );
+    assert_eq!(
+        parse_runtime_event("finished=0 tick=14800", Some(99), &items).unwrap(),
+        Some(PlaybackEvent::LineFinished {
+            index: 0,
+            game_tick_ms: Some(14800),
+        })
     );
     assert_eq!(
         parse_runtime_event("playback-completed", Some(99), &items).unwrap(),
@@ -574,10 +757,175 @@ fn parses_dracuriot_runtime_event_lines() {
         Some(PlaybackEvent::WindowClosed)
     );
     assert!(parse_runtime_event("playing=5 storage=a.ks", Some(99), &items).is_err());
+    assert!(parse_runtime_event("line-ready=5 tick=1", Some(99), &items).is_err());
     assert_eq!(
         parse_runtime_event("error=boom", Some(99), &items).unwrap_err(),
         "boom"
     );
+}
+
+#[test]
+fn recorder_helpers_format_names_manifest_crop_and_audio_padding() {
+    assert_eq!(clip_filename(0, 1), "001.mp4");
+    assert_eq!(clip_filename(11, 50), "012.mp4");
+    assert_eq!(clip_filename(999, 1200), "1000.mp4");
+
+    let clips = vec![ClipRecord {
+        index: 0,
+        file: "001.mp4".into(),
+        speaker: "美羽".into(),
+        text: "「早上好\\n\"佑斗\"」".into(),
+        position: Position {
+            storage: "a.ks".into(),
+            label: "*dummy1".into(),
+            text_index: NonZeroU32::new(8).unwrap(),
+        },
+        start_ms: 1200,
+        end_ms: 3450,
+        duration_ms: 2250,
+    }];
+    let json = format_manifest_json(&clips);
+    assert!(json.contains("\"file\": \"001.mp4\""));
+    assert!(json.contains("\"text\": \"「早上好\\\\n\\\"佑斗\\\"」\""));
+    assert!(json.contains("\"duration_ms\": 2250"));
+
+    assert_eq!(
+        compute_crop_from_rects([92, 69, 1388, 848], [100, 100, 1380, 820]).unwrap(),
+        ClientCrop {
+            left: 8,
+            top: 31,
+            right: 8,
+            bottom: 28,
+            width: 1280,
+            height: 720,
+        }
+    );
+    assert!(compute_crop_from_rects([0, 0, 100, 100], [10, 10, 10, 50]).is_err());
+
+    // 1 second elapsed at 48kHz, 0 frames written, 480 incoming frames => pad 47520 frames.
+    assert_eq!(
+        compute_silence_frames_to_pad(Duration::from_secs(1), 0, 480, 48_000),
+        47_520
+    );
+    // Within 20ms jitter tolerance => no padding.
+    assert_eq!(
+        compute_silence_frames_to_pad(Duration::from_millis(100), 4320, 480, 48_000),
+        0
+    );
+    // Idle gap > 10ms => pad up to expected.
+    assert_eq!(
+        compute_silence_frames_to_pad(Duration::from_millis(500), 0, 0, 48_000),
+        24_000
+    );
+
+    assert_eq!(
+        compute_export_scale_filter(DisplayTarget::Default, Some((1280, 720))),
+        None
+    );
+    assert_eq!(
+        compute_export_scale_filter(DisplayTarget::BorderlessFullscreen, Some((1920, 1080))),
+        None
+    );
+    assert_eq!(
+        compute_export_scale_filter(DisplayTarget::size(1920, 1080).unwrap(), Some((1920, 1080))),
+        None
+    );
+    let fallback_filter =
+        compute_export_scale_filter(DisplayTarget::size(1920, 1080).unwrap(), Some((1280, 720)))
+            .unwrap();
+    assert!(fallback_filter.contains("scale=1920:1080"));
+    assert!(fallback_filter.contains("pad=1920:1080"));
+}
+
+#[test]
+fn parses_display_targets_and_round_trips_app_config_toml() {
+    assert_eq!("default".parse::<DisplayTarget>().unwrap(), DisplayTarget::Default);
+    assert_eq!(
+        "FULLSCREEN".parse::<DisplayTarget>().unwrap(),
+        DisplayTarget::BorderlessFullscreen
+    );
+    assert_eq!(
+        "1080p".parse::<DisplayTarget>().unwrap(),
+        DisplayTarget::Size {
+            width: 1920,
+            height: 1080
+        }
+    );
+    assert_eq!(
+        "1600×900".parse::<DisplayTarget>().unwrap(),
+        DisplayTarget::Size {
+            width: 1600,
+            height: 900
+        }
+    );
+    assert!("1921x1080".parse::<DisplayTarget>().is_err());
+    assert!("100x100".parse::<DisplayTarget>().is_err());
+    assert!("not-a-size".parse::<DisplayTarget>().is_err());
+
+    let mut cfg = AppConfig::default();
+    cfg.general.language = Language::SimplifiedChinese;
+    cfg.general.adapter = "dracuriot".into();
+    cfg.general.game_path = r#"D:\SteamLibrary\steamapps\common\Dracu-Riot\dracuriot64.exe"#.into();
+    cfg.playback.auto = true;
+    cfg.playback.display = DisplayTarget::BorderlessFullscreen;
+    cfg.recording.display = DisplayTarget::size(1920, 1080).unwrap();
+    cfg.recording.fps = 60;
+    cfg.recording.capture_cursor = true;
+    cfg.recording.ffmpeg_path = r"C:\Tools\ffmpeg.exe".into();
+    cfg.encoding.export_crf = 15;
+    cfg.runtime.ffmpeg_stats_period_ms = 50;
+
+    let toml_text = cfg.to_toml_string();
+    let parsed = AppConfig::parse_toml(&toml_text).unwrap();
+    assert_eq!(parsed, cfg);
+
+    // Partial TOML with comments, single-quoted Windows paths, and underscore ints.
+    let partial = r#"
+        # partial override
+        [general]
+        language = "zh-CN" # trailing comment
+        game_path = 'C:\Games\Dracu-Riot #1\dracuriot64.exe'
+
+        [recording]
+        display = "1080p"
+        post_line_wait_ms = 1_200
+
+        [runtime]
+        recorder_ready_timeout_ms = 25_000
+    "#;
+    let partial_cfg = AppConfig::parse_toml(partial).unwrap();
+    assert_eq!(partial_cfg.general.language, Language::SimplifiedChinese);
+    assert_eq!(
+        partial_cfg.general.game_path,
+        r"C:\Games\Dracu-Riot #1\dracuriot64.exe"
+    );
+    assert_eq!(
+        partial_cfg.recording.display,
+        DisplayTarget::Size {
+            width: 1920,
+            height: 1080
+        }
+    );
+    assert_eq!(partial_cfg.recording.post_line_wait_ms, 1200);
+    assert_eq!(partial_cfg.recording.fps, AppConfig::default().recording.fps);
+    assert_eq!(partial_cfg.runtime.recorder_ready_timeout_ms, 25_000);
+
+    // Reject unknown section/key and out-of-range values.
+    assert!(AppConfig::parse_toml("[unknown]\na = 1").unwrap_err().contains("未知配置段"));
+    assert!(AppConfig::parse_toml("[recording]\nfoo = 1").unwrap_err().contains("未知配置项"));
+    assert!(AppConfig::parse_toml("[recording]\nfps = 240").unwrap_err().contains("fps"));
+    assert!(AppConfig::parse_toml("[encoding]\nexport_preset = \"invalid\"").is_err());
+
+    let dir = unique_temp_dir("galc-app-config-test");
+    let path = dir.join("nested").join("config.toml");
+    assert_eq!(AppConfig::load_or_default(&path).unwrap(), AppConfig::default());
+    cfg.save(&path).unwrap();
+    assert_eq!(AppConfig::load_or_default(&path).unwrap(), cfg);
+    let rec_opts = RecorderOptions::from_config(dir.join("out"), &cfg);
+    assert_eq!(rec_opts.fps, 60);
+    assert_eq!(rec_opts.display, DisplayTarget::Size { width: 1920, height: 1080 });
+    assert_eq!(rec_opts.ffmpeg_stats_period_ms, 50);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -617,6 +965,102 @@ fn seeds_isolated_save_data_with_steam_priority_and_appdata_fallback() {
     assert_eq!(fs::read(data_dir.join("dracuriot64.cfu")).unwrap(), b"cfu-64");
     assert!(!data_dir.join("unrelated.txt").exists());
     assert!(!data_dir.join("other.png").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local DRACU-RIOT! installation and Windows 10 20348+ / Windows 11"]
+fn live_wasapi_loopback_captures_dracuriot_audio() {
+    struct AudioCheckObserver {
+        pcm_path: PathBuf,
+        capture: Option<WasapiLoopbackCapture>,
+        hwnd: Option<u64>,
+        line_ready_seen: bool,
+    }
+
+    impl PlaybackObserver for AudioCheckObserver {
+        fn on_event(&mut self, event: &PlaybackEvent) -> Result<(), Box<dyn Error>> {
+            match event {
+                PlaybackEvent::WindowReady { pid, .. } => {
+                    let pid = (*pid).ok_or("missing pid")?;
+                    let hwnd = find_window_for_pid(pid, Duration::from_secs(10))?;
+                    let crop = compute_client_crop(hwnd)?;
+                    println!(
+                        "live window ready: hwnd={hwnd} client={}x{}",
+                        crop.width, crop.height
+                    );
+                    assert_eq!(
+                        (crop.width, crop.height),
+                        (1920, 1080),
+                        "expected borderless 1920x1080 client area"
+                    );
+                    let cap = WasapiLoopbackCapture::start(pid, &self.pcm_path)?;
+                    cap.begin_recording(Instant::now());
+                    self.hwnd = Some(hwnd);
+                    self.capture = Some(cap);
+                }
+                PlaybackEvent::LineReady { index: 0, .. } => {
+                    self.line_ready_seen = true;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let dir = unique_temp_dir("galc-live-audio-test");
+    fs::create_dir_all(&dir).unwrap();
+    let pcm_path = dir.join("audio.pcm");
+    let items = vec![PlaybackItem {
+        position: Position {
+            storage: "x_★本編－その２（覚醒）.ks".into(),
+            label: "*dummy1".into(),
+            text_index: NonZeroU32::new(8).unwrap(),
+        },
+        speaker: "美羽".into(),
+        text: "「早上好，佑斗」".into(),
+    }];
+
+    let mut observer = AudioCheckObserver {
+        pcm_path: pcm_path.clone(),
+        capture: None,
+        hwnd: None,
+        line_ready_seen: false,
+    };
+
+    let outcome = workflow::play_items(
+        &DracuRiotAdapter,
+        None,
+        items,
+        PlaybackOptions {
+            mode: PlaybackMode::Automated,
+            transition: TransitionConfig::new(TransitionKind::None, Some(0)).unwrap(),
+            display: DisplayTarget::Size {
+                width: 1920,
+                height: 1080,
+            },
+            recording: Some(RecordingHint::default()),
+            runtime: RuntimeTuning::default(),
+        },
+        &mut observer,
+    )
+    .unwrap();
+    assert_eq!(outcome, PlaybackOutcome::Completed);
+    assert!(observer.hwnd.is_some());
+    assert!(observer.line_ready_seen);
+
+    let frames = observer.capture.take().unwrap().stop().unwrap();
+    assert!(frames > 48_000, "expected >1s of audio frames, got {frames}");
+
+    let raw = fs::read(&pcm_path).unwrap();
+    let peak = raw
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]).saturating_abs())
+        .max()
+        .unwrap_or(0);
+    println!("live audio check: hwnd={:?} frames={frames} peak_i16={peak}", observer.hwnd);
+    assert!(peak > 500, "captured audio appears silent (peak={peak})");
 
     let _ = fs::remove_dir_all(&dir);
 }
