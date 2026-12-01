@@ -10,12 +10,23 @@ var gcOrigPlay = void;
 var gcOrigShutdown = void;
 var gcClosing = false;
 
+// Overlay transition state
+var gcOverlay = void;
+var gcBlack = void;
+var gcTransMode = "crossfade";
+var gcTransDuration = 400;
+var gcTransPhase = "idle";
+var gcTransStartTick = 0;
+var gcWaitStartTick = 0;
+var gcContinuousRegistered = false;
+
 function gcNote(value) {
     gcReport.add(value);
     gcReport.save(System.dataPath + "entry.txt");
 }
 
 function gcFail(message) {
+    gcCleanupTransition();
     gcNote("error=" + message);
     System.exit(1);
 }
@@ -45,14 +56,221 @@ function gcLoadPlaylist() {
     }
 }
 
+function gcLoadTransition() {
+    var path = System.dataPath + "transition.tsv";
+    if (!Storages.isExistentStorage(path)) return;
+    var lines = [];
+    lines.load(path);
+    for (var i = 0; i < lines.count; i++) {
+        var line = lines[i];
+        if (line === void || line == "") continue;
+        var cols = line.split("\t");
+        if (cols.count >= 1 && cols[0] != "") {
+            gcTransMode = cols[0];
+        }
+        if (cols.count >= 2 && cols[1] != "") {
+            var dur = +cols[1];
+            gcTransDuration = dur >= 0 ? dur : 0;
+        }
+        break;
+    }
+}
+
+function gcEnsureOverlayLayers() {
+    if (typeof global.kag == "void" || kag.primaryLayer === void) return;
+    var w = kag.primaryLayer.width;
+    var h = kag.primaryLayer.height;
+    if (gcBlack === void) {
+        gcBlack = new Layer(kag, kag.primaryLayer);
+        gcBlack.name = "GalClipperBlack";
+        gcBlack.setImageSize(w, h);
+        gcBlack.setSizeToImageSize();
+        gcBlack.fillRect(0, 0, w, h, 0xFF000000);
+        gcBlack.absolute = 99999998;
+        gcBlack.hitThreshold = 256;
+        gcBlack.visible = false;
+    } else if (gcBlack.width != w || gcBlack.height != h) {
+        gcBlack.setImageSize(w, h);
+        gcBlack.setSizeToImageSize();
+        gcBlack.fillRect(0, 0, w, h, 0xFF000000);
+    }
+    if (gcOverlay === void) {
+        gcOverlay = new Layer(kag, kag.primaryLayer);
+        gcOverlay.name = "GalClipperOverlay";
+        gcOverlay.setImageSize(w, h);
+        gcOverlay.setSizeToImageSize();
+        gcOverlay.absolute = 99999999;
+        gcOverlay.hitThreshold = 256;
+        gcOverlay.visible = false;
+    }
+}
+
+function gcRegisterContinuous() {
+    if (!gcContinuousRegistered) {
+        System.addContinuousHandler(gcOnTransitionTick);
+        gcContinuousRegistered = true;
+    }
+}
+
+function gcUnregisterContinuous() {
+    if (gcContinuousRegistered) {
+        System.removeContinuousHandler(gcOnTransitionTick);
+        gcContinuousRegistered = false;
+    }
+}
+
+function gcCleanupTransition() {
+    gcUnregisterContinuous();
+    if (gcOverlay !== void) {
+        try {
+            gcOverlay.visible = false;
+            invalidate gcOverlay;
+        } catch (e) {}
+        gcOverlay = void;
+    }
+    if (gcBlack !== void) {
+        try {
+            gcBlack.visible = false;
+            invalidate gcBlack;
+        } catch (e) {}
+        gcBlack = void;
+    }
+    gcTransPhase = "idle";
+}
+
+function gcCaptureCurrentFrame() {
+    try {
+        gcUnregisterContinuous();
+        gcEnsureOverlayLayers();
+        if (gcOverlay === void) return;
+        var w = kag.primaryLayer.width;
+        var h = kag.primaryLayer.height;
+        gcOverlay.visible = false;
+        gcBlack.visible = false;
+        gcOverlay.setPos(0, 0);
+        gcOverlay.setImageSize(w, h);
+        gcOverlay.setSizeToImageSize();
+        gcOverlay.imageLeft = 0;
+        gcOverlay.imageTop = 0;
+        gcOverlay.piledCopy(0, 0, kag.primaryLayer, 0, 0, w, h);
+        gcOverlay.opacity = 255;
+        gcOverlay.visible = true;
+        gcTransPhase = "holding";
+    } catch (e) {
+        gcCleanupTransition();
+    }
+}
+
+function gcBeginFadeOutIfNeeded() {
+    if (gcTransMode == "fade" && gcTransDuration > 0 && gcTransPhase == "holding") {
+        gcBlack.opacity = 255;
+        gcBlack.visible = true;
+        gcTransPhase = "fade_out";
+        gcTransStartTick = System.getTickCount();
+        gcRegisterContinuous();
+        tf.gcFadeWait = (int)(gcTransDuration / 2);
+        if (tf.gcFadeWait < 1) tf.gcFadeWait = 1;
+    } else {
+        tf.gcFadeWait = 0;
+    }
+}
+
+function gcIsNewSceneReady(elapsed) {
+    var m = kag.fore.messages[0];
+    if (m === void || !m.visible || m.opacity < 250) return false;
+    var inTrans = (typeof kag.inTransition != "undefined" && kag.inTransition);
+    if (inTrans) return false;
+    return (kag.currentTextLength > 0 || elapsed >= 300);
+}
+
+function gcStartRevealWait() {
+    if (gcTransPhase != "holding" && gcTransPhase != "fade_out") return;
+    if (gcTransMode == "fade" && gcTransDuration > 0) {
+        gcOverlay.visible = false;
+        gcBlack.opacity = 255;
+        gcBlack.visible = true;
+    }
+    gcTransPhase = "waiting_ready";
+    gcWaitStartTick = System.getTickCount();
+    gcRegisterContinuous();
+}
+
+function gcOnTransitionTick(tick) {
+    try {
+        if (gcTransPhase == "fade_out") {
+            var half = gcTransDuration / 2.0;
+            var elapsed = tick - gcTransStartTick;
+            var t = half > 0 ? elapsed / half : 1.0;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            var e = t * t * (3.0 - 2.0 * t);
+            gcOverlay.opacity = (int)(255 * (1.0 - e) + 0.5);
+            if (t >= 1.0) {
+                gcOverlay.visible = false;
+                gcTransPhase = "holding";
+                gcUnregisterContinuous();
+            }
+        } else if (gcTransPhase == "waiting_ready") {
+            var elapsed = tick - gcWaitStartTick;
+            if (gcIsNewSceneReady(elapsed) || elapsed >= 1500) {
+                if (gcTransMode == "none" || gcTransDuration <= 0) {
+                    gcOverlay.visible = false;
+                    gcBlack.visible = false;
+                    gcTransPhase = "idle";
+                    gcUnregisterContinuous();
+                } else {
+                    gcTransPhase = "animating";
+                    gcTransStartTick = tick;
+                }
+            }
+        } else if (gcTransPhase == "animating") {
+            var dur = (gcTransMode == "fade") ? (gcTransDuration / 2.0) : gcTransDuration;
+            var elapsed = tick - gcTransStartTick;
+            var t = dur > 0 ? elapsed / dur : 1.0;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            var e = t * t * (3.0 - 2.0 * t);
+            if (gcTransMode == "crossfade") {
+                gcOverlay.opacity = (int)(255 * (1.0 - e) + 0.5);
+            } else if (gcTransMode == "fade") {
+                gcBlack.opacity = (int)(255 * (1.0 - e) + 0.5);
+            } else if (gcTransMode == "wipe") {
+                var w = kag.primaryLayer.width;
+                var h = kag.primaryLayer.height;
+                var x = (int)(w * e + 0.5);
+                var rem = w - x;
+                if (rem <= 0) {
+                    gcOverlay.visible = false;
+                } else {
+                    gcOverlay.setPos(x, 0, rem, h);
+                    gcOverlay.imageLeft = -x;
+                }
+            } else {
+                t = 1.0;
+            }
+            if (t >= 1.0) {
+                gcOverlay.visible = false;
+                gcBlack.visible = false;
+                gcTransPhase = "idle";
+                gcUnregisterContinuous();
+            }
+        } else {
+            gcUnregisterContinuous();
+        }
+    } catch (e) {
+        gcCleanupTransition();
+    }
+}
+
 function gcInitPlayback() {
-    gcNote("playback-init count=" + gcItems.count);
+    gcNote("playback-init count=" + gcItems.count + " transition=" + gcTransMode + ":" + gcTransDuration);
     if (Storages.isExistentStorage(System.dataPath + "auto-mode")) {
         gcAutoEnabled = true;
     }
     if (typeof kag.shutdown == "Object" && gcOrigShutdown === void) {
         gcOrigShutdown = kag.shutdown;
         kag.shutdown = function() {
+            gcCleanupTransition();
             if (!gcClosing) {
                 gcClosing = true;
                 gcNote("window-closed");
@@ -72,8 +290,12 @@ function gcEnsurePlayerHook() {
         gcOrigPlay = p.play;
         p.play = function() {
             if (gcActive && gcTargetReached) {
+                gcAutoEnabled = (typeof kag.autoMode != "undefined" && kag.autoMode);
                 gcActive = false;
                 gcNote("finished=" + gcCurrentIndex);
+                if (gcCurrentIndex + 1 < gcItems.count) {
+                    gcCaptureCurrentFrame();
+                }
                 return 0;
             }
             var r = gcOrigPlay();
@@ -86,6 +308,7 @@ function gcEnsurePlayerHook() {
                     + " textId=" + this.curTextId
                     + " line=" + this.curLine
                 );
+                gcStartRevealWait();
             }
             return r;
         };
@@ -94,9 +317,6 @@ function gcEnsurePlayerHook() {
 
 function gcPrepareItem(index) {
     try {
-        if (index > 0) {
-            gcAutoEnabled = (typeof kag.autoMode != "undefined" && kag.autoMode);
-        }
         try {
             if (typeof kag.stopAllVoices == "Object") kag.stopAllVoices();
         } catch (e) {}
@@ -105,6 +325,7 @@ function gcPrepareItem(index) {
         gcTargetReached = false;
         gcActive = false;
         tf.start_storage = gcItems[index]["storage"];
+        gcBeginFadeOutIfNeeded();
     } catch (e) {
         gcFail("prepare(" + index + "): " + e.message);
     }
@@ -123,13 +344,20 @@ function gcSeekItem(index) {
 
 function gcRestoreMode() {
     try {
-        if (gcAutoEnabled && typeof kag.enterAutoMode == "Object") {
-            kag.enterAutoMode();
+        if (gcAutoEnabled) {
+            if (typeof kag.enterAutoMode == "Object" && !kag.autoMode) {
+                kag.enterAutoMode();
+            }
+        } else {
+            if (typeof kag.cancelAutoMode == "Object" && kag.autoMode) {
+                kag.cancelAutoMode();
+            }
         }
     } catch (e) {}
 }
 
 function gcFinishPlayback() {
+    gcCleanupTransition();
     gcClosing = true;
     gcNote("playback-completed");
     System.exit(0);
@@ -147,6 +375,7 @@ try {
     }
     try { kag.saveSystemVariables = function() {}; } catch (e) {}
     gcLoadPlaylist();
+    gcLoadTransition();
     var gcScene = System.dataPath + "playlist.ks";
     if (!Storages.isExistentStorage(gcScene)) {
         throw new Exception("playlist.ks not found");

@@ -1,6 +1,6 @@
 use crate::adapter::{
     PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome, PlaybackPlan,
-    PlaybackSession,
+    PlaybackSession, TransitionConfig,
 };
 use crate::catalog::Position;
 use std::env;
@@ -108,12 +108,25 @@ pub fn resolve_game_executable(explicit: Option<&Path>) -> Result<PathBuf, Box<d
 
 /// Generates a sequential KAG scenario script playing each selected position in order.
 pub fn generate_playlist_ks(positions: &[Position]) -> String {
-    let mut out = String::from("*entry\r\n[eval exp=\"gcInitPlayback()\"]\r\n");
+    let mut out = String::from(
+        "*entry\r\n\
+         [eval exp=\"gcInitPlayback()\"]\r\n\
+         [syscover visible=false]\r\n\
+         [startanchor cond=!kag.startAnchorEnabled]\r\n\
+         [clearvar]\r\n\
+         [store enabled=true]\r\n\
+         [historyopt uiload]\r\n\
+         [sysinit]\r\n\
+         [initscene msgmode]\r\n\
+         [quickmenu fadein]\r\n\
+         [sysupdate]\r\n",
+    );
     for idx in 0..positions.len() {
         let _ = write!(
             out,
             "\r\n*item_{idx}\r\n\
              [eval exp=\"gcPrepareItem({idx})\"]\r\n\
+             [wait time=&tf.gcFadeWait cond=\"tf.gcFadeWait > 0\" canskip=false]\r\n\
              [syscurrent name=\"start\"]\r\n\
              [initscene msgmode]\r\n\
              [linemode]\r\n\
@@ -135,6 +148,11 @@ pub fn encode_playlist_tsv(positions: &[Position]) -> String {
         let _ = write!(out, "{}\t{}\t{}\r\n", pos.storage, pos.label, pos.text_index);
     }
     out
+}
+
+/// Encodes the transition effect and duration as a single tab-separated row for TJS.
+pub fn encode_transition_tsv(transition: TransitionConfig) -> String {
+    format!("{}\t{}\r\n", transition.kind.as_str(), transition.duration_ms)
 }
 
 /// Encodes text as UTF-16LE with BOM, as expected by Kirikiri KAG and TJS `Array.load`.
@@ -206,6 +224,114 @@ fn windows_argument(name: &str, path: &Path) -> Result<String, Box<dyn Error>> {
     Ok(format!("-{name}={value}"))
 }
 
+/// Parses `"accountid"` from Steam's `steam_autocloud.vdf`.
+pub fn parse_steam_autocloud_account_id(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("\"accountid\"") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some(id) = rest.strip_suffix('"') else {
+            continue;
+        };
+        if !id.is_empty() && !id.contains('"') {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn find_steam_remote_dir(game_dir: &Path) -> Option<PathBuf> {
+    let mut userdata_roots = Vec::new();
+    for root in [
+        r"C:\Program Files (x86)\Steam\userdata",
+        r"C:\Program Files\Steam\userdata",
+    ] {
+        let candidate = PathBuf::from(root);
+        if candidate.is_dir() && !userdata_roots.contains(&candidate) {
+            userdata_roots.push(candidate);
+        }
+    }
+    if let Some(steam_root) = game_dir.ancestors().nth(3) {
+        let candidate = steam_root.join("userdata");
+        if candidate.is_dir() && !userdata_roots.contains(&candidate) {
+            userdata_roots.push(candidate);
+        }
+    }
+
+    if let Ok(vdf) = fs::read_to_string(game_dir.join("savedata").join("steam_autocloud.vdf"))
+        && let Some(account_id) = parse_steam_autocloud_account_id(&vdf)
+    {
+        for root in &userdata_roots {
+            let remote = root.join(&account_id).join("1340140").join("remote");
+            if remote.is_dir() {
+                return Some(remote);
+            }
+        }
+    }
+
+    let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for root in userdata_roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let remote = entry.path().join("1340140").join("remote");
+            if !remote.is_dir() {
+                continue;
+            }
+            for probe in ["datasc.ksd", "datasu.ksd"] {
+                if let Ok(meta) = fs::metadata(remote.join(probe))
+                    && let Ok(modified) = meta.modified()
+                    && latest.as_ref().is_none_or(|(best, _)| modified > *best)
+                {
+                    latest = Some((modified, remote.clone()));
+                }
+            }
+        }
+    }
+    latest.map(|(_, path)| path)
+}
+
+/// Copies a read-only snapshot of user settings and system flags into an isolated `-datapath`.
+pub fn seed_isolated_save_data(
+    data_dir: &Path,
+    steam_remote_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+) {
+    for name in ["datasc.ksd", "datasu.ksd"] {
+        let copied = steam_remote_dir
+            .map(|dir| dir.join(name))
+            .filter(|src| src.is_file())
+            .is_some_and(|src| fs::copy(src, data_dir.join(name)).is_ok());
+        if !copied
+            && let Some(src) = appdata_dir.map(|dir| dir.join(name)).filter(|p| p.is_file())
+        {
+            let _ = fs::copy(src, data_dir.join(name));
+        }
+    }
+    if let Some(dir) = appdata_dir {
+        for name in ["dracuriot64.cfu", "dracuriot.cfu"] {
+            let src = dir.join(name);
+            if src.is_file() {
+                let _ = fs::copy(src, data_dir.join(name));
+            }
+        }
+    }
+}
+
+fn seed_user_config_into_data_dir(game_dir: &Path, data_dir: &Path) {
+    let steam_remote = find_steam_remote_dir(game_dir);
+    let appdata_dir = env::var_os("APPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("YuzuSoft").join("dracuriot"));
+    seed_isolated_save_data(data_dir, steam_remote.as_deref(), appdata_dir.as_deref());
+}
+
 /// Active Kirikiri Z playback session for DRACU-RIOT!.
 pub struct KirikiriSession {
     child: Child,
@@ -230,6 +356,7 @@ impl KirikiriSession {
 
         let data_dir = run_dir.join("data");
         fs::create_dir_all(&data_dir)?;
+        seed_user_config_into_data_dir(game_dir, &data_dir);
 
         let positions: Vec<Position> = plan.items.iter().map(|i| i.position.clone()).collect();
         let script_path = run_dir.join("galclipper-play.tjs");
@@ -242,6 +369,10 @@ impl KirikiriSession {
             data_dir.join("playlist.tsv"),
             encode_utf16le_bom(&encode_playlist_tsv(&positions)),
         )?;
+        fs::write(
+            data_dir.join("transition.tsv"),
+            encode_utf16le_bom(&encode_transition_tsv(plan.transition)),
+        )?;
         if plan.mode == PlaybackMode::Automated {
             fs::write(data_dir.join("auto-mode"), b"1")?;
         }
@@ -251,6 +382,7 @@ impl KirikiriSession {
         let child = Command::new(&executable)
             .current_dir(game_dir)
             .env("SteamAppId", "1340140")
+            .arg("-steam=no")
             .arg(windows_argument("datapath", &data_dir)?)
             .arg(windows_argument("startup", &script_path)?)
             .stdin(Stdio::null())

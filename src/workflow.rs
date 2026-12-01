@@ -1,6 +1,6 @@
 use crate::adapter::{
     GameAdapter, IndexSummary, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
-    PlaybackPlan,
+    PlaybackPlan, TransitionConfig,
 };
 use crate::catalog::CatalogWriter;
 use std::env;
@@ -56,6 +56,7 @@ pub fn play_items(
     explicit_game: Option<&Path>,
     items: Vec<PlaybackItem>,
     mode: PlaybackMode,
+    transition: TransitionConfig,
     observer: &mut dyn PlaybackObserver,
 ) -> Result<PlaybackOutcome, Box<dyn Error>> {
     if items.is_empty() {
@@ -75,6 +76,7 @@ pub fn play_items(
         executable,
         items,
         mode,
+        transition,
     };
 
     let result = (|| {

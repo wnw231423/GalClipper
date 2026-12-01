@@ -8,6 +8,7 @@ pub mod workflow;
 pub use adapter::{
     GameAdapter, GameDescriptor, IndexSummary, NoopObserver, PlaybackEvent, PlaybackItem,
     PlaybackMode, PlaybackObserver, PlaybackOutcome, PlaybackPlan, PlaybackSession,
+    TransitionConfig, TransitionKind,
 };
 pub use catalog::{CatalogEntry, CatalogWriter, Language, Position, SearchHit, search};
 pub use games::{default_registry, dracuriot};

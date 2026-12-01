@@ -1,6 +1,8 @@
 use crate::catalog::{CatalogWriter, Position};
 use std::error::Error;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 /// Static metadata describing a supported game/engine adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +36,96 @@ pub enum PlaybackMode {
     Automated,
 }
 
+/// Visual transition effect applied when switching between non-contiguous dialogue items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionKind {
+    #[default]
+    Crossfade,
+    Fade,
+    Wipe,
+    None,
+}
+
+impl TransitionKind {
+    /// Returns the canonical CLI / runtime identifier for this transition effect.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Crossfade => "crossfade",
+            Self::Fade => "fade",
+            Self::Wipe => "wipe",
+            Self::None => "none",
+        }
+    }
+}
+
+impl fmt::Display for TransitionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TransitionKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "crossfade" | "xfade" => Ok(Self::Crossfade),
+            "fade" | "black" | "fade-black" => Ok(Self::Fade),
+            "wipe" => Ok(Self::Wipe),
+            "none" | "off" | "cut" => Ok(Self::None),
+            _ => Err(format!(
+                "未知转场效果 {value}，可选 crossfade、fade、wipe、none"
+            )),
+        }
+    }
+}
+
+/// Transition effect and duration configuration for switching between playlist items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransitionConfig {
+    pub kind: TransitionKind,
+    pub duration_ms: u32,
+}
+
+impl TransitionConfig {
+    pub const DEFAULT_DURATION_MS: u32 = 400;
+    pub const MAX_DURATION_MS: u32 = 10_000;
+
+    /// Builds a validated [`TransitionConfig`], applying the default duration when omitted.
+    pub fn new(kind: TransitionKind, duration_ms: Option<u32>) -> Result<Self, String> {
+        let ms = match duration_ms {
+            Some(ms) => {
+                if ms > Self::MAX_DURATION_MS {
+                    return Err(format!("转场耗时不能超过 {} 毫秒", Self::MAX_DURATION_MS));
+                }
+                ms
+            }
+            None if kind == TransitionKind::None => 0,
+            None => Self::DEFAULT_DURATION_MS,
+        };
+        Ok(Self {
+            kind,
+            duration_ms: ms,
+        })
+    }
+}
+
+impl Default for TransitionConfig {
+    fn default() -> Self {
+        Self {
+            kind: TransitionKind::Crossfade,
+            duration_ms: Self::DEFAULT_DURATION_MS,
+        }
+    }
+}
+
 /// Generic playback plan passed to a [`GameAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackPlan {
     pub executable: PathBuf,
     pub items: Vec<PlaybackItem>,
     pub mode: PlaybackMode,
+    pub transition: TransitionConfig,
 }
 
 /// Lifecycle events emitted by a running [`PlaybackSession`] for observers/recorders.

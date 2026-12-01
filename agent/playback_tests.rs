@@ -1,16 +1,19 @@
 use galclipper::dracuriot::play::{
-    encode_playlist_tsv, encode_utf16le_bom, generate_playlist_ks, parse_runtime_event,
-    resolve_game_executable,
+    encode_playlist_tsv, encode_transition_tsv, encode_utf16le_bom, generate_playlist_ks,
+    parse_runtime_event, parse_steam_autocloud_account_id, resolve_game_executable,
+    seed_isolated_save_data,
 };
 use galclipper::{
     CatalogEntry, CatalogWriter, GameAdapter, GameDescriptor, GameRegistry, IndexSummary,
     Language, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
-    PlaybackPlan, PlaybackSession, Position, parse_selection, search, select_positions, workflow,
+    PlaybackPlan, PlaybackSession, Position, TransitionConfig, TransitionKind, parse_selection,
+    search, select_positions, workflow,
 };
 use std::error::Error;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,7 +82,14 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
     ];
     let ks = generate_playlist_ks(&positions);
     assert!(ks.contains("*entry\r\n[eval exp=\"gcInitPlayback()\"]\r\n"));
+    assert!(ks.contains("[syscover visible=false]\r\n"));
+    assert!(ks.contains("[store enabled=true]\r\n"));
+    assert!(ks.contains("[historyopt uiload]\r\n"));
+    assert!(ks.contains("[sysinit]\r\n"));
+    assert!(ks.contains("[quickmenu fadein]\r\n"));
+    assert!(ks.contains("[sysupdate]\r\n"));
     assert!(ks.contains("*item_0\r\n[eval exp=\"gcPrepareItem(0)\"]\r\n"));
+    assert!(ks.contains("[wait time=&tf.gcFadeWait cond=\"tf.gcFadeWait > 0\" canskip=false]\r\n"));
     assert!(ks.contains("*item_1\r\n[eval exp=\"gcPrepareItem(1)\"]\r\n"));
     assert!(ks.contains("[eval exp=\"gcSeekItem(1)\"]\r\n"));
     assert!(ks.contains("[eval exp=\"gcRestoreMode()\"]\r\n[sceneplay]\r\n"));
@@ -89,6 +99,10 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
     assert_eq!(
         tsv,
         "x_★本編－その２（覚醒）.ks\t*dummy1\t8\r\nx_美羽－その４（初体験）.ks\t*dummy1\t3\r\n"
+    );
+    assert_eq!(
+        encode_transition_tsv(TransitionConfig::new(TransitionKind::Wipe, Some(500)).unwrap()),
+        "wipe\t500\r\n"
     );
 
     let encoded = encode_utf16le_bom(&tsv);
@@ -191,6 +205,7 @@ struct MockConfig {
 struct MockAdapter {
     cfg: MockConfig,
     last_run_dir: Arc<Mutex<Option<PathBuf>>>,
+    last_plan: Arc<Mutex<Option<PlaybackPlan>>>,
 }
 
 impl GameAdapter for MockAdapter {
@@ -239,6 +254,7 @@ impl GameAdapter for MockAdapter {
         run_dir: &Path,
     ) -> Result<Box<dyn PlaybackSession>, Box<dyn Error>> {
         *self.last_run_dir.lock().unwrap() = Some(run_dir.to_path_buf());
+        *self.last_plan.lock().unwrap() = Some(plan.clone());
         fs::write(run_dir.join("marker.txt"), b"ok")?;
         Ok(Box::new(MockSession {
             items: plan.items.clone(),
@@ -310,6 +326,7 @@ fn registry_resolves_by_id_alias_and_game_path() {
             fail_session: false,
         },
         last_run_dir: Arc::default(),
+        last_plan: Arc::default(),
     }));
     // Single registered adapter is chosen by default.
     assert_eq!(registry.resolve(None, None).unwrap().descriptor().id, "alpha");
@@ -322,6 +339,7 @@ fn registry_resolves_by_id_alias_and_game_path() {
             fail_session: false,
         },
         last_run_dir: Arc::default(),
+        last_plan: Arc::default(),
     }));
 
     // Multiple adapters require explicit --adapter or matching game path.
@@ -341,6 +359,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
     fs::write(dir.join("mock.pak"), b"").unwrap();
 
     let last_run_dir = Arc::new(Mutex::new(None));
+    let last_plan = Arc::new(Mutex::new(None));
     let adapter = MockAdapter {
         cfg: MockConfig {
             id: "mock",
@@ -349,6 +368,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
             fail_session: false,
         },
         last_run_dir: Arc::clone(&last_run_dir),
+        last_plan: Arc::clone(&last_plan),
     };
 
     let catalog_path = dir.join("dialogue.tsv");
@@ -364,16 +384,21 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         speaker: hits[0].speaker.to_owned(),
         text: hits[0].text.to_owned(),
     }];
+    let custom_transition = TransitionConfig::new(TransitionKind::Fade, Some(650)).unwrap();
     let mut observer = RecordingObserver::default();
     let outcome = workflow::play_items(
         &adapter,
         Some(&dir),
         items.clone(),
         PlaybackMode::Automated,
+        custom_transition,
         &mut observer,
     )
     .unwrap();
     assert_eq!(outcome, PlaybackOutcome::Completed);
+    let recorded_plan = last_plan.lock().unwrap().clone().unwrap();
+    assert_eq!(recorded_plan.mode, PlaybackMode::Automated);
+    assert_eq!(recorded_plan.transition, custom_transition);
     assert_eq!(
         observer.events,
         vec![
@@ -400,6 +425,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         Some(&dir),
         items.clone(),
         PlaybackMode::Interactive,
+        TransitionConfig::default(),
         &mut failing_observer,
     )
     .unwrap_err();
@@ -417,12 +443,14 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
             fail_session: true,
         },
         last_run_dir: Arc::clone(&last_run_dir),
+        last_plan: Arc::default(),
     };
     let err = workflow::play_items(
         &failing_adapter,
         Some(&dir),
         items,
         PlaybackMode::Interactive,
+        TransitionConfig::default(),
         &mut RecordingObserver::default(),
     )
     .unwrap_err();
@@ -431,6 +459,79 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
     assert!(err_run_dir.exists());
     let _ = fs::remove_dir_all(&err_run_dir);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_transition_kinds_and_validates_durations() {
+    assert_eq!("crossfade".parse::<TransitionKind>().unwrap(), TransitionKind::Crossfade);
+    assert_eq!("XFADE".parse::<TransitionKind>().unwrap(), TransitionKind::Crossfade);
+    assert_eq!("fade".parse::<TransitionKind>().unwrap(), TransitionKind::Fade);
+    assert_eq!("wipe".parse::<TransitionKind>().unwrap(), TransitionKind::Wipe);
+    assert_eq!("none".parse::<TransitionKind>().unwrap(), TransitionKind::None);
+    assert!("dissolve".parse::<TransitionKind>().is_err());
+
+    assert_eq!(
+        TransitionConfig::default(),
+        TransitionConfig {
+            kind: TransitionKind::Crossfade,
+            duration_ms: TransitionConfig::DEFAULT_DURATION_MS,
+        }
+    );
+    assert_eq!(
+        TransitionConfig::new(TransitionKind::None, None).unwrap(),
+        TransitionConfig {
+            kind: TransitionKind::None,
+            duration_ms: 0,
+        }
+    );
+    assert_eq!(
+        TransitionConfig::new(TransitionKind::Wipe, None).unwrap(),
+        TransitionConfig {
+            kind: TransitionKind::Wipe,
+            duration_ms: TransitionConfig::DEFAULT_DURATION_MS,
+        }
+    );
+    assert!(TransitionConfig::new(TransitionKind::Crossfade, Some(10_001)).is_err());
+}
+
+#[test]
+fn galc_cli_documents_and_validates_auto_and_transition_flags() {
+    let bin = env!("CARGO_BIN_EXE_galc");
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--auto"));
+    assert!(help_text.contains("--transition"));
+    assert!(help_text.contains("--transition-ms"));
+
+    let auto_conflict = Command::new(bin)
+        .args(["search", "美羽", "早上好", "--no-play", "--auto"])
+        .output()
+        .unwrap();
+    assert!(!auto_conflict.status.success());
+    assert!(String::from_utf8_lossy(&auto_conflict.stderr).contains("--no-play 不能与 --auto 同时使用"));
+
+    let trans_conflict = Command::new(bin)
+        .args(["search", "美羽", "早上好", "--no-play", "--transition", "fade"])
+        .output()
+        .unwrap();
+    assert!(!trans_conflict.status.success());
+    assert!(String::from_utf8_lossy(&trans_conflict.stderr).contains("--no-play 不能与转场参数同时使用"));
+
+    let bad_kind = Command::new(bin)
+        .args(["search", "美羽", "早上好", "--transition", "unknown"])
+        .output()
+        .unwrap();
+    assert!(!bad_kind.status.success());
+    assert!(String::from_utf8_lossy(&bad_kind.stderr).contains("未知转场效果"));
+
+    let bad_ms = Command::new(bin)
+        .args(["search", "美羽", "早上好", "--transition-ms", "15000"])
+        .output()
+        .unwrap();
+    assert!(!bad_ms.status.success());
+    assert!(String::from_utf8_lossy(&bad_ms.stderr).contains("转场耗时不能超过"));
 }
 
 #[test]
@@ -477,4 +578,45 @@ fn parses_dracuriot_runtime_event_lines() {
         parse_runtime_event("error=boom", Some(99), &items).unwrap_err(),
         "boom"
     );
+}
+
+#[test]
+fn parses_steam_autocloud_account_id() {
+    let valid = "\"steam_autocloud.vdf\"\r\n{\r\n\t\"accountid\"\t\t\"1067954379\"\r\n}\r\n";
+    assert_eq!(
+        parse_steam_autocloud_account_id(valid).as_deref(),
+        Some("1067954379")
+    );
+    assert_eq!(parse_steam_autocloud_account_id("\"other\" \"123\""), None);
+    assert_eq!(parse_steam_autocloud_account_id("\"accountid\" \"\""), None);
+    assert_eq!(parse_steam_autocloud_account_id("\"accountid\" 123"), None);
+    assert_eq!(parse_steam_autocloud_account_id("\"accountid\" \"12\"3\""), None);
+}
+
+#[test]
+fn seeds_isolated_save_data_with_steam_priority_and_appdata_fallback() {
+    let dir = unique_temp_dir("galc-seed-test");
+    let data_dir = dir.join("data");
+    let steam_dir = dir.join("steam");
+    let appdata_dir = dir.join("appdata");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&steam_dir).unwrap();
+    fs::create_dir_all(&appdata_dir).unwrap();
+
+    fs::write(steam_dir.join("datasc.ksd"), b"steam-sc").unwrap();
+    fs::write(steam_dir.join("unrelated.txt"), b"ignore").unwrap();
+    fs::write(appdata_dir.join("datasc.ksd"), b"appdata-sc").unwrap();
+    fs::write(appdata_dir.join("datasu.ksd"), b"appdata-su").unwrap();
+    fs::write(appdata_dir.join("dracuriot64.cfu"), b"cfu-64").unwrap();
+    fs::write(appdata_dir.join("other.png"), b"ignore").unwrap();
+
+    seed_isolated_save_data(&data_dir, Some(&steam_dir), Some(&appdata_dir));
+
+    assert_eq!(fs::read(data_dir.join("datasc.ksd")).unwrap(), b"steam-sc");
+    assert_eq!(fs::read(data_dir.join("datasu.ksd")).unwrap(), b"appdata-su");
+    assert_eq!(fs::read(data_dir.join("dracuriot64.cfu")).unwrap(), b"cfu-64");
+    assert!(!data_dir.join("unrelated.txt").exists());
+    assert!(!data_dir.join("other.png").exists());
+
+    let _ = fs::remove_dir_all(&dir);
 }
