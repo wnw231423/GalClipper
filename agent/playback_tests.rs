@@ -564,7 +564,51 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     assert!(help_text.contains("--size"));
     assert!(help_text.contains("--fullscreen"));
     assert!(help_text.contains("--config"));
+    assert!(help_text.contains("--regex"));
+    assert!(help_text.contains("-E"));
     assert!(help_text.contains("galc config"));
+
+    let regex_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--regex", "--no-regex"])
+        .output()
+        .unwrap();
+    assert!(!regex_conflict.status.success());
+    assert!(String::from_utf8_lossy(&regex_conflict.stderr).contains("--regex 不能与 --no-regex 同时使用"));
+
+    let catalog_path = dir.join("dialogue.tsv");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&catalog_path, LINES).unwrap();
+
+    let regex_cn = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args(["search", "美羽", "早上好2|早上好4", "-l", "zh-CN", "-E", "--no-play"])
+        .output()
+        .unwrap();
+    assert!(regex_cn.status.success());
+    let regex_cn_out = String::from_utf8_lossy(&regex_cn.stdout);
+    assert_eq!(regex_cn_out.lines().count(), 2);
+    assert!(regex_cn_out.contains("早上好2"));
+    assert!(regex_cn_out.contains("早上好4"));
+
+    let regex_cross = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args(["search", "美羽", "おはよう", "-l", "zh-CN", "-E", "--no-play"])
+        .output()
+        .unwrap();
+    assert!(regex_cross.status.success());
+    assert!(String::from_utf8_lossy(&regex_cross.stdout).trim().is_empty());
+
+    let regex_bad = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args(["search", "美羽", "[unclosed", "-E", "--no-play"])
+        .output()
+        .unwrap();
+    assert!(!regex_bad.status.success());
+    assert!(String::from_utf8_lossy(&regex_bad.stderr).contains("无效的正则表达式"));
 
     let auto_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -864,6 +908,7 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
 
     let mut cfg = AppConfig::default();
     cfg.general.language = Language::SimplifiedChinese;
+    cfg.general.regex = true;
     cfg.general.adapter = "dracuriot".into();
     cfg.general.game_path = r#"D:\SteamLibrary\steamapps\common\Dracu-Riot\dracuriot64.exe"#.into();
     cfg.playback.auto = true;

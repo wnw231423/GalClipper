@@ -23,6 +23,7 @@ const VALID_X264_PRESETS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GeneralConfig {
     pub language: Language,
+    pub regex: bool,
     pub adapter: String,
     pub game_path: String,
 }
@@ -31,6 +32,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             language: Language::Japanese,
+            regex: false,
             adapter: String::new(),
             game_path: String::new(),
         }
@@ -308,6 +310,9 @@ impl AppConfig {
                     .parse()
                     .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
             }
+            ("general", "regex") => {
+                self.general.regex = value.into_bool(key, line_no)?;
+            }
             ("general", "adapter") => {
                 self.general.adapter = value.into_string(key, line_no)?;
             }
@@ -422,6 +427,8 @@ impl AppConfig {
         out.push_str("[general]\n");
         let _ = writeln!(out, "# 默认搜索语言: ja | en | zh-CN | zh-TW");
         let _ = writeln!(out, "language = {}", quote_toml_str(self.general.language.as_str()));
+        let _ = writeln!(out, "# 默认是否将搜索关键词按正则表达式解析（不跨语言匹配）");
+        let _ = writeln!(out, "regex = {}", self.general.regex);
         let _ = writeln!(out, "# 默认游戏适配器 ID（留空则自动选择或探测）");
         let _ = writeln!(out, "adapter = {}", quote_toml_str(&self.general.adapter));
         let _ = writeln!(out, "# 默认游戏目录或主程序路径（留空则自动探测 Steam 库）");

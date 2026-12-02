@@ -2,8 +2,9 @@ use galclipper::recorder::{MAX_FPS, MIN_FPS};
 use galclipper::workflow;
 use galclipper::{
     AppConfig, DisplayTarget, Language, NoopObserver, PlaybackMode, PlaybackOptions,
-    PlaybackOutcome, RecorderOptions, RecordingHint, RuntimeTuning, SegmentRecorder,
-    TransitionConfig, TransitionKind, default_registry, parse_selection, search, select_items,
+    PlaybackOutcome, RecorderOptions, RecordingHint, RuntimeTuning, SearchMode, SegmentRecorder,
+    TransitionConfig, TransitionKind, default_registry, parse_selection, search_with_mode,
+    select_items,
 };
 use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -14,8 +15,9 @@ const HELP: &str = "\
 galc games
 galc config [show|path|init [--force]] [--config <路径>]
 galc index <脚本目录> [-a|--adapter <适配器ID>]
-galc search <角色名> <关键词> [-l ja|en|zh-CN|zh-TW] [-s|--select <编号>] [--auto] [--size <尺寸>|--fullscreen] [-r|--record <输出目录> [--fps <15-60>] [--post-wait <毫秒>]] [-t|--transition crossfade|fade|wipe|none] [--transition-ms <毫秒>] [--no-play] [--config <路径>] [-g|--game <游戏路径>] [-a|--adapter <适配器ID>]
+galc search <角色名> <关键词或正则> [-l ja|en|zh-CN|zh-TW] [-E|--regex|--no-regex] [-s|--select <编号>] [--auto] [--size <尺寸>|--fullscreen] [-r|--record <输出目录> [--fps <15-60>] [--post-wait <毫秒>]] [-t|--transition crossfade|fade|wipe|none] [--transition-ms <毫秒>] [--no-play] [--config <路径>] [-g|--game <游戏路径>] [-a|--adapter <适配器ID>]
 默认搜索日语原文。角色名可用原名或所选语言的显示名，含空格的关键词请加引号。
+传入 -E|--regex 可将第二个参数按正则表达式在当前所选语言内匹配（不会跨语言匹配，例如 -l ja 只搜日语原文）；加 --no-regex 可覆盖配置中的 regex=true。
 在交互终端下会列出编号并提示多选（如 1,3,5、1-3、all），选中后启动游戏依次播出。
 传入 --auto 可启动即自动连续播放（游戏内也可点击 AUTO 按钮切换）；默认使用 crossfade 400ms 平滑转场。
 传入 --size <尺寸>（如 1080p、720p、1920x1080、fullscreen）或 --fullscreen 可指定窗口/无边框全屏尺寸（1080p 屏幕下 1080p 自动无边框全屏）。
@@ -42,6 +44,7 @@ struct SearchOptions {
     speaker: String,
     keyword: String,
     language: Language,
+    search_mode: SearchMode,
     select: Option<String>,
     auto: bool,
     display: DisplayTarget,
@@ -190,6 +193,8 @@ fn parse_config_args(args: &[String]) -> Result<ConfigCommandOptions, Box<dyn st
 
 fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::error::Error>> {
     let mut cli_language = None;
+    let mut cli_regex = false;
+    let mut cli_no_regex = false;
     let mut select = None;
     let mut cli_auto = false;
     let mut cli_size = None;
@@ -238,6 +243,8 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
                 "-l" | "--language" => {
                     cli_language = Some(take_flag_value(args, &mut i, arg)?.parse()?);
                 }
+                "-E" | "--regex" => cli_regex = true,
+                "--no-regex" => cli_no_regex = true,
                 "-s" | "--select" => {
                     select = Some(take_flag_value(args, &mut i, arg)?.to_owned());
                 }
@@ -280,6 +287,9 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         i += 1;
     }
 
+    if cli_regex && cli_no_regex {
+        return Err("--regex 不能与 --no-regex 同时使用".into());
+    }
     if cli_fullscreen && cli_size.is_some() {
         return Err("--fullscreen 不能与 --size 同时使用".into());
     }
@@ -349,10 +359,21 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         .or_else(|| non_empty_str(&config.general.adapter));
     let runtime = config.runtime_tuning();
 
+    let search_mode = if cli_regex {
+        SearchMode::Regex
+    } else if cli_no_regex {
+        SearchMode::Literal
+    } else if config.general.regex {
+        SearchMode::Regex
+    } else {
+        SearchMode::Literal
+    };
+
     Ok(SearchOptions {
         speaker: (*speaker).to_owned(),
         keyword: (*keyword).to_owned(),
         language: cli_language.unwrap_or(config.general.language),
+        search_mode,
         select,
         auto: cli_auto || config.playback.auto,
         display,
@@ -465,7 +486,13 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
     let adapter = registry.resolve(opts.adapter.as_deref(), opts.game.as_deref())?;
     let path = workflow::catalog_path_for(adapter)?;
     let catalog = workflow::load_catalog(&path)?;
-    let hits = search(&catalog, &opts.speaker, &opts.keyword, opts.language)?;
+    let hits = search_with_mode(
+        &catalog,
+        &opts.speaker,
+        &opts.keyword,
+        opts.language,
+        opts.search_mode,
+    )?;
     if hits.is_empty() {
         if opts.select.is_some() {
             return Err("没有匹配的台词，无法播出".into());

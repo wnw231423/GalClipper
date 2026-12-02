@@ -12,7 +12,10 @@ pub use adapter::{
     PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOptions, PlaybackOutcome, PlaybackPlan,
     PlaybackSession, RecordingHint, RuntimeTuning, TransitionConfig, TransitionKind,
 };
-pub use catalog::{CatalogEntry, CatalogWriter, Language, Position, SearchHit, search};
+pub use catalog::{
+    CatalogEntry, CatalogWriter, Language, Position, SearchHit, SearchMode, search,
+    search_with_mode,
+};
 pub use config::{
     AppConfig, EncodingConfig, GeneralConfig, PlaybackConfig, RecordingConfig, RuntimeConfig,
 };

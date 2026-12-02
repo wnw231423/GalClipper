@@ -1,3 +1,4 @@
+use regex::Regex;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
@@ -167,12 +168,43 @@ pub struct SearchHit<'a> {
     pub text: &'a str,
 }
 
+/// Text matching mode used when searching dialogue entries within one language column.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+pub enum SearchMode {
+    #[default]
+    Literal,
+    Regex,
+}
+
+/// Searches dialogue entries strictly within `language` using literal substring matching.
 pub fn search<'a>(
     catalog: &'a str,
     speaker: &str,
     keyword: &str,
     language: Language,
 ) -> Result<Vec<SearchHit<'a>>, String> {
+    search_with_mode(catalog, speaker, keyword, language, SearchMode::Literal)
+}
+
+/// Searches dialogue entries strictly within `language` using either literal or regex matching.
+/// Matching never crosses into other language columns.
+pub fn search_with_mode<'a>(
+    catalog: &'a str,
+    speaker: &str,
+    pattern: &str,
+    language: Language,
+    mode: SearchMode,
+) -> Result<Vec<SearchHit<'a>>, String> {
+    let compiled_regex = match mode {
+        SearchMode::Literal => None,
+        SearchMode::Regex => Some(
+            Regex::new(pattern)
+                .map_err(|e| format!("无效的正则表达式 {pattern}：{e}"))?,
+        ),
+    };
+
     let mut hits = Vec::new();
     let offset = 4 + 2 * language as usize;
     for (i, row) in catalog.lines().enumerate() {
@@ -189,9 +221,13 @@ pub fn search<'a>(
         let canonical = columns[3];
         let display = columns[offset];
         let text = columns[offset + 1];
+        let matched = match &compiled_regex {
+            Some(re) => re.is_match(text),
+            None => text.contains(pattern),
+        };
         if (speaker.eq_ignore_ascii_case(canonical) || speaker.eq_ignore_ascii_case(display))
             && !text.is_empty()
-            && text.contains(keyword)
+            && matched
         {
             hits.push(SearchHit {
                 position: Position {
