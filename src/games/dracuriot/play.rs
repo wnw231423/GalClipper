@@ -1,8 +1,8 @@
 use crate::adapter::{
     DisplayTarget, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
-    PlaybackPlan, PlaybackSession, RuntimeTuning, TransitionConfig,
+    PlaybackPlan, PlaybackSession, RuntimeTuning, SubtitleConfig, TransitionConfig,
 };
-use crate::catalog::Position;
+use crate::catalog::{Language, Position};
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -151,6 +151,50 @@ pub fn encode_playlist_tsv(positions: &[Position]) -> String {
     let mut out = String::new();
     for pos in positions {
         let _ = write!(out, "{}\t{}\t{}\r\n", pos.storage, pos.label, pos.text_index);
+    }
+    out
+}
+
+/// Maps a [`Language`] to DRACU-RIOT!'s numeric `LanguageTags` index (`jp=0, en=1, cn=2, tw=3`).
+pub fn dracuriot_lang_index(language: Language) -> i32 {
+    match language {
+        Language::Japanese => 0,
+        Language::English => 1,
+        Language::SimplifiedChinese => 2,
+        Language::TraditionalChinese => 3,
+    }
+}
+
+/// Encodes default primary and secondary subtitle indices (`-1` disables the second subtitle).
+pub fn encode_subtitle_tsv(subtitle: SubtitleConfig) -> String {
+    let main_idx = dracuriot_lang_index(subtitle.primary);
+    let sub_idx = subtitle
+        .secondary
+        .filter(|&s| s != subtitle.primary)
+        .map(dracuriot_lang_index)
+        .unwrap_or(-1);
+    format!("{main_idx}\t{sub_idx}\r\n")
+}
+
+/// Encodes playlist items with per-item resolved subtitle indices (`main\tsub`) for TJS.
+pub fn encode_playlist_items_tsv(
+    items: &[PlaybackItem],
+    default_subtitle: SubtitleConfig,
+) -> String {
+    let mut out = String::new();
+    for item in items {
+        let sub = item.subtitle.unwrap_or(default_subtitle);
+        let main_idx = dracuriot_lang_index(sub.primary);
+        let sub_idx = sub
+            .secondary
+            .filter(|&s| s != sub.primary)
+            .map(dracuriot_lang_index)
+            .unwrap_or(-1);
+        let _ = write!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\r\n",
+            item.position.storage, item.position.label, item.position.text_index, main_idx, sub_idx
+        );
     }
     out
 }
@@ -429,7 +473,11 @@ impl KirikiriSession {
         )?;
         fs::write(
             data_dir.join("playlist.tsv"),
-            encode_utf16le_bom(&encode_playlist_tsv(&positions)),
+            encode_utf16le_bom(&encode_playlist_items_tsv(&plan.items, plan.subtitle)),
+        )?;
+        fs::write(
+            data_dir.join("subtitle.tsv"),
+            encode_utf16le_bom(&encode_subtitle_tsv(plan.subtitle)),
         )?;
         fs::write(
             data_dir.join("transition.tsv"),

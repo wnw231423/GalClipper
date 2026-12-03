@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Identifies a dialogue line position within a game's script resources.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub storage: String,
     pub label: String,
@@ -178,6 +178,63 @@ pub enum SearchMode {
     Regex,
 }
 
+const MULTI_SPEAKER_SEPARATORS: [char; 10] = ['・', '·', '＆', '&', '、', ',', '／', '/', '＋', '+'];
+
+fn split_ascii_and_parts<'a>(segment: &'a str, out: &mut Vec<&'a str>) {
+    let mut rest = segment.trim();
+    if let Some(prefix) = rest.get(..4)
+        && prefix.eq_ignore_ascii_case("and ")
+    {
+        rest = rest[4..].trim();
+    }
+    let mut start = 0usize;
+    for (idx, _) in rest.char_indices() {
+        if idx < start {
+            continue;
+        }
+        if let Some(window) = rest.get(idx..idx + 5)
+            && window.eq_ignore_ascii_case(" and ")
+        {
+            let part = rest[start..idx].trim();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            start = idx + 5;
+        }
+    }
+    let tail = rest[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+}
+
+fn speaker_field_matches(query: &str, field: &str) -> bool {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if query.eq_ignore_ascii_case(trimmed) {
+        return true;
+    }
+    let mut parts = Vec::new();
+    for segment in trimmed.split(MULTI_SPEAKER_SEPARATORS) {
+        split_ascii_and_parts(segment, &mut parts);
+    }
+    parts.into_iter().any(|part| query.eq_ignore_ascii_case(part))
+}
+
+/// Checks whether a speaker query matches a catalog row, supporting empty queries (all speakers)
+/// as well as combined multi-speaker attributions such as `"美羽・梓"` or `"Miu and Azusa"`.
+pub fn speaker_matches(query: &str, canonical: &str, ja_display: &str, lang_display: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    speaker_field_matches(query, canonical)
+        || speaker_field_matches(query, ja_display)
+        || speaker_field_matches(query, lang_display)
+}
+
 /// Searches dialogue entries strictly within `language` using literal substring matching.
 pub fn search<'a>(
     catalog: &'a str,
@@ -219,15 +276,14 @@ pub fn search_with_mode<'a>(
         }
         let text_index = columns[2].parse().map_err(|_| invalid())?;
         let canonical = columns[3];
+        let ja_display = columns[4];
         let display = columns[offset];
         let text = columns[offset + 1];
         let matched = match &compiled_regex {
             Some(re) => re.is_match(text),
             None => text.contains(pattern),
         };
-        if (speaker.eq_ignore_ascii_case(canonical) || speaker.eq_ignore_ascii_case(display))
-            && !text.is_empty()
-            && matched
+        if speaker_matches(speaker, canonical, ja_display, display) && !text.is_empty() && matched
         {
             hits.push(SearchHit {
                 position: Position {

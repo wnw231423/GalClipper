@@ -1,10 +1,10 @@
 use galclipper::recorder::{MAX_FPS, MIN_FPS};
 use galclipper::workflow;
 use galclipper::{
-    AppConfig, DisplayTarget, Language, NoopObserver, PlaybackMode, PlaybackOptions,
-    PlaybackOutcome, RecorderOptions, RecordingHint, RuntimeTuning, SearchMode, SegmentRecorder,
-    TransitionConfig, TransitionKind, default_registry, parse_selection, search_with_mode,
-    select_items,
+    AppConfig, DisplayTarget, Language, NoopObserver, PlaybackLanguage, PlaybackMode,
+    PlaybackOptions, PlaybackOutcome, RecorderOptions, RecordingHint, RuntimeTuning, SearchMode,
+    SegmentRecorder, SubtitleConfig, TransitionConfig, TransitionKind, default_registry,
+    parse_selection, search_with_mode, select_items,
 };
 use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -15,9 +15,11 @@ const HELP: &str = "\
 galc games
 galc config [show|path|init [--force]] [--config <路径>]
 galc index <脚本目录> [-a|--adapter <适配器ID>]
-galc search <角色名> <关键词或正则> [-l ja|en|zh-CN|zh-TW] [-E|--regex|--no-regex] [-s|--select <编号>] [--auto] [--size <尺寸>|--fullscreen] [-r|--record <输出目录> [--fps <15-60>] [--post-wait <毫秒>]] [-t|--transition crossfade|fade|wipe|none] [--transition-ms <毫秒>] [--no-play] [--config <路径>] [-g|--game <游戏路径>] [-a|--adapter <适配器ID>]
-默认搜索日语原文。角色名可用原名或所选语言的显示名，含空格的关键词请加引号。
-传入 -E|--regex 可将第二个参数按正则表达式在当前所选语言内匹配（不会跨语言匹配，例如 -l ja 只搜日语原文）；加 --no-regex 可覆盖配置中的 regex=true。
+galc search [<角色名>] <关键词或正则> [-l ja|en|zh-CN|zh-TW] [--play-lang auto|ja|en|zh-CN|zh-TW] [--bilingual|--no-bilingual] [--sub-lang ja|en|zh-CN|zh-TW] [-E|--regex|--no-regex] [-s|--select <编号>] [--auto] [--size <尺寸>|--fullscreen] [-r|--record <输出目录> [--fps <15-60>] [--post-wait <毫秒>]] [-t|--transition crossfade|fade|wipe|none] [--transition-ms <毫秒>] [--no-play] [--config <路径>] [-g|--game <游戏路径>] [-a|--adapter <适配器ID>]
+默认搜索日语原文。角色名可用原名或所选语言的显示名（支持多人同时说话，如搜“梓”也能命中“美羽・梓”）；省略角色名或传入 \"*\"/\"\" 可搜索全部角色。含空格的关键词请加引号。
+默认播放语言为 auto（未指定 --play-lang 且配置未固定语言时，以 -l 搜索语言作为游戏主字幕语言）；传入 --play-lang 可指定播放语言。
+传入 --bilingual 可启用双语字幕，传入 --sub-lang <语言> 可指定第二字幕语言（传入 --no-bilingual 可关闭配置中的双语字幕）。
+传入 -E|--regex 可将关键词按正则表达式在当前所选语言内匹配（不会跨语言匹配，例如 -l ja 只搜日语原文）；加 --no-regex 可覆盖配置中的 regex=true。
 在交互终端下会列出编号并提示多选（如 1,3,5、1-3、all），选中后启动游戏依次播出。
 传入 --auto 可启动即自动连续播放（游戏内也可点击 AUTO 按钮切换）；默认使用 crossfade 400ms 平滑转场。
 传入 --size <尺寸>（如 1080p、720p、1920x1080、fullscreen）或 --fullscreen 可指定窗口/无边框全屏尺寸（1080p 屏幕下 1080p 自动无边框全屏）。
@@ -44,6 +46,7 @@ struct SearchOptions {
     speaker: String,
     keyword: String,
     language: Language,
+    subtitle: SubtitleConfig,
     search_mode: SearchMode,
     select: Option<String>,
     auto: bool,
@@ -193,6 +196,10 @@ fn parse_config_args(args: &[String]) -> Result<ConfigCommandOptions, Box<dyn st
 
 fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::error::Error>> {
     let mut cli_language = None;
+    let mut cli_play_lang: Option<PlaybackLanguage> = None;
+    let mut cli_bilingual = false;
+    let mut cli_no_bilingual = false;
+    let mut cli_sub_lang: Option<Language> = None;
     let mut cli_regex = false;
     let mut cli_no_regex = false;
     let mut select = None;
@@ -215,6 +222,10 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         let arg = args[i].as_str();
         if let Some(val) = arg.strip_prefix("--language=") {
             cli_language = Some(val.parse()?);
+        } else if let Some(val) = arg.strip_prefix("--play-lang=") {
+            cli_play_lang = Some(val.parse()?);
+        } else if let Some(val) = arg.strip_prefix("--sub-lang=") {
+            cli_sub_lang = Some(val.parse()?);
         } else if let Some(val) = arg.strip_prefix("--select=") {
             select = Some(val.to_owned());
         } else if let Some(val) = arg.strip_prefix("--size=") {
@@ -242,6 +253,14 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
             match arg {
                 "-l" | "--language" => {
                     cli_language = Some(take_flag_value(args, &mut i, arg)?.parse()?);
+                }
+                "--play-lang" => {
+                    cli_play_lang = Some(take_flag_value(args, &mut i, arg)?.parse()?);
+                }
+                "--bilingual" => cli_bilingual = true,
+                "--no-bilingual" => cli_no_bilingual = true,
+                "--sub-lang" => {
+                    cli_sub_lang = Some(take_flag_value(args, &mut i, arg)?.parse()?);
                 }
                 "-E" | "--regex" => cli_regex = true,
                 "--no-regex" => cli_no_regex = true,
@@ -290,6 +309,12 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
     if cli_regex && cli_no_regex {
         return Err("--regex 不能与 --no-regex 同时使用".into());
     }
+    if cli_bilingual && cli_no_bilingual {
+        return Err("--bilingual 不能与 --no-bilingual 同时使用".into());
+    }
+    if cli_no_bilingual && cli_sub_lang.is_some() {
+        return Err("--no-bilingual 不能与 --sub-lang 同时使用".into());
+    }
     if cli_fullscreen && cli_size.is_some() {
         return Err("--fullscreen 不能与 --size 同时使用".into());
     }
@@ -298,6 +323,11 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
     }
     if no_play && cli_auto {
         return Err("--no-play 不能与 --auto 同时使用".into());
+    }
+    if no_play
+        && (cli_play_lang.is_some() || cli_bilingual || cli_no_bilingual || cli_sub_lang.is_some())
+    {
+        return Err("--no-play 不能与播放语言或双语字幕参数同时使用".into());
     }
     if no_play && (cli_size.is_some() || cli_fullscreen) {
         return Err("--no-play 不能与窗口尺寸参数同时使用".into());
@@ -312,8 +342,13 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         return Err("--fps 和 --post-wait 仅在指定 --record 时有效".into());
     }
 
-    let [speaker, keyword] = positionals.as_slice() else {
-        return Err(HELP.into());
+    let (speaker, keyword) = match positionals.as_slice() {
+        [keyword] => ("", *keyword),
+        [speaker, keyword] => {
+            let normalized = if speaker.trim() == "*" { "" } else { *speaker };
+            (normalized, *keyword)
+        }
+        _ => return Err(HELP.into()),
     };
 
     let config_path = match cli_config {
@@ -369,10 +404,26 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         SearchMode::Literal
     };
 
+    let language = cli_language.unwrap_or(config.general.language);
+    let play_lang = cli_play_lang.unwrap_or(config.playback.language);
+    let primary = play_lang.resolve(language);
+    let bilingual = if cli_bilingual {
+        true
+    } else if cli_no_bilingual {
+        false
+    } else if cli_sub_lang.is_some() {
+        true
+    } else {
+        config.playback.bilingual
+    };
+    let sub_language = cli_sub_lang.unwrap_or(config.playback.sub_language);
+    let subtitle = SubtitleConfig::new(primary, bilingual, sub_language);
+
     Ok(SearchOptions {
         speaker: (*speaker).to_owned(),
         keyword: (*keyword).to_owned(),
-        language: cli_language.unwrap_or(config.general.language),
+        language,
+        subtitle,
         search_mode,
         select,
         auto: cli_auto || config.playback.auto,
@@ -479,8 +530,8 @@ fn run_index(opts: IndexOptions) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
-    if opts.speaker.trim().is_empty() || opts.keyword.trim().is_empty() {
-        return Err("角色名和关键词不能为空".into());
+    if opts.keyword.trim().is_empty() {
+        return Err("关键词不能为空".into());
     }
     let registry = default_registry();
     let adapter = registry.resolve(opts.adapter.as_deref(), opts.game.as_deref())?;
@@ -542,9 +593,10 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
         format!("{} {}ms", opts.transition.kind, opts.transition.duration_ms)
     };
 
+    let sub_hint = opts.subtitle.display_summary();
     if let Some(output_dir) = opts.record_dir {
         eprintln!(
-            "准备在 [{}] 自动播放并逐句录制 {} 条台词至 {}（{}fps，尺寸：{}，句尾留白 {}ms，转场：{trans_hint}）...",
+            "准备在 [{}] 自动播放并逐句录制 {} 条台词至 {}（字幕：{sub_hint}，{}fps，尺寸：{}，句尾留白 {}ms，转场：{trans_hint}）...",
             adapter.descriptor().display_name,
             items.len(),
             output_dir.display(),
@@ -565,6 +617,7 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
                 mode: PlaybackMode::Automated,
                 transition: opts.transition,
                 display: opts.display,
+                subtitle: opts.subtitle,
                 recording: Some(RecordingHint {
                     post_line_wait_ms: opts.post_wait_ms,
                 }),
@@ -603,7 +656,7 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
             "游戏内点击推进，开启 AUTO 可自动连续播放"
         };
         eprintln!(
-            "准备按所选顺序在 [{}] 播出 {} 条台词（{mode_hint}，尺寸：{}，转场：{trans_hint}）...",
+            "准备按所选顺序在 [{}] 播出 {} 条台词（{mode_hint}，字幕：{sub_hint}，尺寸：{}，转场：{trans_hint}）...",
             adapter.descriptor().display_name,
             items.len(),
             opts.display
@@ -617,6 +670,7 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
                 mode,
                 transition: opts.transition,
                 display: opts.display,
+                subtitle: opts.subtitle,
                 recording: None,
                 runtime: opts.runtime,
             },

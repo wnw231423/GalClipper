@@ -38,6 +38,12 @@ var gcRecorderReadyTimeoutMs = 20000;
 var gcHeartbeatIntervalMs = 40;
 var gcWindowSettleMs = 250;
 
+// Subtitle language state (-1 = disabled for sub language)
+var gcDefaultMainLang = -1;
+var gcDefaultSubLang = -1;
+var gcAppliedMainLang = -999;
+var gcAppliedSubLang = -999;
+
 function gcNote(value) {
     gcReport.add(value);
     gcReport.save(System.dataPath + "entry.txt");
@@ -63,10 +69,14 @@ function gcLoadPlaylist() {
         if (cols.count < 3) {
             throw new Exception("invalid playlist line " + (i + 1));
         }
+        var mainLang = (cols.count >= 4 && cols[3] != "") ? +cols[3] : gcDefaultMainLang;
+        var subLang = (cols.count >= 5 && cols[4] != "") ? +cols[4] : gcDefaultSubLang;
         gcItems.add(%[
             "storage" => cols[0],
             "label" => cols[1],
-            "idx" => +cols[2]
+            "idx" => +cols[2],
+            "mainLang" => mainLang,
+            "subLang" => subLang
         ]);
     }
     if (gcItems.count == 0) {
@@ -129,6 +139,36 @@ function gcLoadRuntimeConfig() {
     if (cols.count >= 3 && cols[2] != "") {
         var settle = +cols[2];
         if (settle >= 0) gcWindowSettleMs = settle;
+    }
+}
+
+function gcLoadSubtitleConfig() {
+    var cols = gcReadFirstTsvRow("subtitle.tsv");
+    if (cols === void) return;
+    if (cols.count >= 1 && cols[0] != "") {
+        gcDefaultMainLang = +cols[0];
+    }
+    if (cols.count >= 2 && cols[1] != "") {
+        gcDefaultSubLang = +cols[1];
+    }
+}
+
+function gcApplySubtitle(mainLang, subLang) {
+    if (mainLang === void || mainLang < 0) return;
+    var effectiveSub = (subLang !== void && subLang >= 0 && subLang != mainLang) ? subLang : -1;
+    if (gcAppliedMainLang == mainLang && gcAppliedSubLang == effectiveSub) return;
+    try {
+        if (typeof global.SetLanguageType == "Object") {
+            SetLanguageType(mainLang);
+        }
+        if (typeof global.SetSubLanguageType == "Object") {
+            SetSubLanguageType(effectiveSub);
+        }
+        gcAppliedMainLang = mainLang;
+        gcAppliedSubLang = effectiveSub;
+        gcNote("subtitle-applied main=" + mainLang + " sub=" + effectiveSub);
+    } catch (e) {
+        gcFail("subtitle: " + e.message);
     }
 }
 
@@ -408,6 +448,7 @@ function gcPollRecordGo() {
 
 function gcPrepareWindowForSession() {
     tf.gcWindowWait = 0;
+    gcApplySubtitle(gcDefaultMainLang, gcDefaultSubLang);
     if (!gcRecordMode && gcDisplayMode == "default") return;
     try {
         if (!kag.visible) kag.visible = true;
@@ -584,6 +625,7 @@ function gcPrepareItem(index) {
         gcWaitingLineReady = false;
         gcActive = false;
         tf.start_storage = gcItems[index]["storage"];
+        gcApplySubtitle(gcItems[index]["mainLang"], gcItems[index]["subLang"]);
         gcBeginFadeOutIfNeeded();
     } catch (e) {
         gcFail("prepare(" + index + "): " + e.message);
@@ -636,6 +678,7 @@ try {
         throw new Exception("original scenario controller unavailable");
     }
     try { kag.saveSystemVariables = function() {}; } catch (e) {}
+    gcLoadSubtitleConfig();
     gcLoadPlaylist();
     gcLoadTransition();
     gcLoadDisplayTarget();

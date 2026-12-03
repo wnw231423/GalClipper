@@ -1,7 +1,9 @@
-use crate::adapter::{DisplayTarget, RuntimeTuning, TransitionConfig, TransitionKind};
+use crate::adapter::{
+    DisplayTarget, PlaybackLanguage, RecordingHint, RuntimeTuning, SubtitleConfig,
+    TransitionConfig, TransitionKind,
+};
 use crate::catalog::Language;
 use crate::recorder::{DEFAULT_FPS, MAX_FPS, MIN_FPS};
-use crate::adapter::RecordingHint;
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -45,6 +47,9 @@ pub struct PlaybackConfig {
     pub transition: TransitionKind,
     pub transition_ms: u32,
     pub display: DisplayTarget,
+    pub language: PlaybackLanguage,
+    pub bilingual: bool,
+    pub sub_language: Language,
 }
 
 impl Default for PlaybackConfig {
@@ -54,6 +59,9 @@ impl Default for PlaybackConfig {
             transition: TransitionKind::Crossfade,
             transition_ms: TransitionConfig::DEFAULT_DURATION_MS,
             display: DisplayTarget::Default,
+            language: PlaybackLanguage::Auto,
+            bilingual: false,
+            sub_language: Language::Japanese,
         }
     }
 }
@@ -176,6 +184,11 @@ impl AppConfig {
             kind: self.recording.transition,
             duration_ms: self.recording.transition_ms,
         }
+    }
+
+    pub fn resolve_subtitle(&self, fallback_language: Language) -> SubtitleConfig {
+        let primary = self.playback.language.resolve(fallback_language);
+        SubtitleConfig::new(primary, self.playback.bilingual, self.playback.sub_language)
     }
 
     /// Validates all configurable ranges and enum invariants.
@@ -338,6 +351,21 @@ impl AppConfig {
                     .parse()
                     .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
             }
+            ("playback", "language") => {
+                self.playback.language = value
+                    .into_string(key, line_no)?
+                    .parse()
+                    .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
+            }
+            ("playback", "bilingual") => {
+                self.playback.bilingual = value.into_bool(key, line_no)?;
+            }
+            ("playback", "sub_language") => {
+                self.playback.sub_language = value
+                    .into_string(key, line_no)?
+                    .parse()
+                    .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
+            }
 
             ("recording", "display") => {
                 self.recording.display = value
@@ -443,6 +471,12 @@ impl AppConfig {
         let _ = writeln!(out, "transition_ms = {}", self.playback.transition_ms);
         let _ = writeln!(out, "# 窗口尺寸: default | fullscreen | 720p | 1080p | 1440p | 宽x高");
         let _ = writeln!(out, "display = {}", quote_toml_str(&self.playback.display.to_string()));
+        let _ = writeln!(out, "# 播放与录制主字幕语言: auto（跟随搜索/收藏语言）| ja | en | zh-CN | zh-TW");
+        let _ = writeln!(out, "language = {}", quote_toml_str(self.playback.language.as_str()));
+        let _ = writeln!(out, "# 是否默认开启双语字幕（播放与录制共用）");
+        let _ = writeln!(out, "bilingual = {}", self.playback.bilingual);
+        let _ = writeln!(out, "# 双语第二字幕语言: ja | en | zh-CN | zh-TW（与主字幕相同时自动退化为单语）");
+        let _ = writeln!(out, "sub_language = {}", quote_toml_str(self.playback.sub_language.as_str()));
 
         out.push_str("\n[recording]\n");
         let _ = writeln!(out, "# 录制窗口尺寸（1080p 在 1080p 屏幕下会自动使用无边框全屏）");

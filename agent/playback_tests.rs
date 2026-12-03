@@ -1,7 +1,8 @@
 use galclipper::dracuriot::play::{
-    encode_display_tsv, encode_playlist_tsv, encode_runtime_tsv, encode_transition_tsv,
-    encode_utf16le_bom, generate_playlist_ks, parse_runtime_event, parse_steam_autocloud_account_id,
-    resolve_game_executable, seed_isolated_save_data,
+    encode_display_tsv, encode_playlist_items_tsv, encode_playlist_tsv, encode_runtime_tsv,
+    encode_subtitle_tsv, encode_transition_tsv, encode_utf16le_bom, generate_playlist_ks,
+    parse_runtime_event, parse_steam_autocloud_account_id, resolve_game_executable,
+    seed_isolated_save_data,
 };
 use galclipper::recorder::{
     clip_filename, compute_export_scale_filter, format_manifest_json,
@@ -10,10 +11,11 @@ use galclipper::recorder::{
 };
 use galclipper::{
     AppConfig, CatalogEntry, CatalogWriter, ClipRecord, DisplayTarget, GameAdapter, GameDescriptor,
-    GameRegistry, IndexSummary, Language, PlaybackEvent, PlaybackItem, PlaybackMode,
-    PlaybackObserver, PlaybackOptions, PlaybackOutcome, PlaybackPlan, PlaybackSession, Position,
-    RecorderOptions, RecordingHint, RuntimeTuning, TransitionConfig, TransitionKind,
-    dracuriot::DracuRiotAdapter, parse_selection, search, select_positions, workflow,
+    GameRegistry, IndexSummary, Language, PlaybackEvent, PlaybackItem, PlaybackLanguage,
+    PlaybackMode, PlaybackObserver, PlaybackOptions, PlaybackOutcome, PlaybackPlan,
+    PlaybackSession, Position, RecorderOptions, RecordingHint, RuntimeTuning, SubtitleConfig,
+    TransitionConfig, TransitionKind, dracuriot::DracuRiotAdapter, parse_selection, search,
+    select_positions, workflow,
 };
 use std::error::Error;
 use std::fs;
@@ -122,6 +124,72 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
         encode_display_tsv(DisplayTarget::size(1920, 1080).unwrap()),
         "size\t1920\t1080\r\n"
     );
+    assert_eq!(
+        encode_subtitle_tsv(SubtitleConfig::new(
+            Language::SimplifiedChinese,
+            false,
+            Language::Japanese
+        )),
+        "2\t-1\r\n"
+    );
+    assert_eq!(
+        encode_subtitle_tsv(SubtitleConfig::new(
+            Language::SimplifiedChinese,
+            true,
+            Language::Japanese
+        )),
+        "2\t0\r\n"
+    );
+    assert_eq!(
+        encode_subtitle_tsv(SubtitleConfig::new(
+            Language::Japanese,
+            true,
+            Language::Japanese
+        )),
+        "0\t-1\r\n"
+    );
+    let playlist_items = vec![
+        PlaybackItem {
+            position: positions[0].clone(),
+            speaker: "梓".into(),
+            text: "cn".into(),
+            subtitle: None,
+        },
+        PlaybackItem {
+            position: positions[1].clone(),
+            speaker: "美羽".into(),
+            text: "en".into(),
+            subtitle: Some(SubtitleConfig::new(
+                Language::English,
+                true,
+                Language::Japanese,
+            )),
+        },
+    ];
+    assert_eq!(
+        encode_playlist_items_tsv(
+            &playlist_items,
+            SubtitleConfig::new(Language::SimplifiedChinese, false, Language::Japanese)
+        ),
+        "x_★本編－その２（覚醒）.ks\t*dummy1\t8\t2\t-1\r\nx_美羽－その４（初体験）.ks\t*dummy1\t3\t1\t0\r\n"
+    );
+    assert_eq!(
+        "auto".parse::<PlaybackLanguage>().unwrap(),
+        PlaybackLanguage::Auto
+    );
+    assert_eq!(
+        "zh-CN".parse::<PlaybackLanguage>().unwrap(),
+        PlaybackLanguage::Fixed(Language::SimplifiedChinese)
+    );
+    assert_eq!(
+        PlaybackLanguage::Auto.resolve(Language::SimplifiedChinese),
+        Language::SimplifiedChinese
+    );
+    assert_eq!(
+        PlaybackLanguage::Fixed(Language::Japanese).resolve(Language::SimplifiedChinese),
+        Language::Japanese
+    );
+    assert!("invalid".parse::<PlaybackLanguage>().is_err());
     assert_eq!(
         encode_runtime_tsv(RuntimeTuning {
             startup_timeout_secs: 90,
@@ -414,12 +482,18 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         position: hits[0].position.clone(),
         speaker: hits[0].speaker.to_owned(),
         text: hits[0].text.to_owned(),
+        subtitle: Some(SubtitleConfig::new(
+            Language::SimplifiedChinese,
+            true,
+            Language::Japanese,
+        )),
     }];
     let custom_transition = TransitionConfig::new(TransitionKind::Fade, Some(650)).unwrap();
     let rec_hint = Some(RecordingHint {
         post_line_wait_ms: 450,
     });
     let custom_display = DisplayTarget::size(1920, 1080).unwrap();
+    let custom_subtitle = SubtitleConfig::new(Language::SimplifiedChinese, true, Language::Japanese);
     let custom_runtime = RuntimeTuning {
         startup_timeout_secs: 45,
         recorder_ready_timeout_ms: 15_000,
@@ -435,6 +509,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
             mode: PlaybackMode::Automated,
             transition: custom_transition,
             display: custom_display,
+            subtitle: custom_subtitle,
             recording: rec_hint,
             runtime: custom_runtime,
         },
@@ -446,6 +521,7 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
     assert_eq!(recorded_plan.mode, PlaybackMode::Automated);
     assert_eq!(recorded_plan.transition, custom_transition);
     assert_eq!(recorded_plan.display, custom_display);
+    assert_eq!(recorded_plan.subtitle, custom_subtitle);
     assert_eq!(recorded_plan.recording, rec_hint);
     assert_eq!(recorded_plan.runtime, custom_runtime);
     assert_eq!(
@@ -566,7 +642,34 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     assert!(help_text.contains("--config"));
     assert!(help_text.contains("--regex"));
     assert!(help_text.contains("-E"));
+    assert!(help_text.contains("--play-lang"));
+    assert!(help_text.contains("--bilingual"));
+    assert!(help_text.contains("--sub-lang"));
     assert!(help_text.contains("galc config"));
+
+    let bilingual_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--bilingual", "--no-bilingual"])
+        .output()
+        .unwrap();
+    assert!(!bilingual_conflict.status.success());
+    assert!(String::from_utf8_lossy(&bilingual_conflict.stderr).contains("--bilingual 不能与 --no-bilingual 同时使用"));
+
+    let sub_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--no-bilingual", "--sub-lang", "ja"])
+        .output()
+        .unwrap();
+    assert!(!sub_conflict.status.success());
+    assert!(String::from_utf8_lossy(&sub_conflict.stderr).contains("--no-bilingual 不能与 --sub-lang 同时使用"));
+
+    let no_play_lang_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args(["search", "美羽", "早上好", "--no-play", "--play-lang", "zh-CN"])
+        .output()
+        .unwrap();
+    assert!(!no_play_lang_conflict.status.success());
+    assert!(String::from_utf8_lossy(&no_play_lang_conflict.stderr).contains("--no-play 不能与播放语言或双语字幕参数同时使用"));
 
     let regex_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -609,6 +712,25 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .unwrap();
     assert!(!regex_bad.status.success());
     assert!(String::from_utf8_lossy(&regex_bad.stderr).contains("无效的正则表达式"));
+
+    // Omitting speaker or passing "" searches across all speakers.
+    let one_arg_all = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args(["search", "早上好", "-l", "zh-CN", "--no-play"])
+        .output()
+        .unwrap();
+    assert!(one_arg_all.status.success());
+    assert_eq!(String::from_utf8_lossy(&one_arg_all.stdout).lines().count(), 4);
+
+    let empty_speaker = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args(["search", "", "早上好", "-l", "zh-CN", "--no-play"])
+        .output()
+        .unwrap();
+    assert!(empty_speaker.status.success());
+    assert_eq!(String::from_utf8_lossy(&empty_speaker.stdout).lines().count(), 4);
 
     let auto_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -742,6 +864,7 @@ fn parses_dracuriot_runtime_event_lines() {
         },
         speaker: "美羽".into(),
         text: "「早上好」".into(),
+        subtitle: None,
     }];
 
     assert_eq!(
@@ -913,6 +1036,9 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     cfg.general.game_path = r#"D:\SteamLibrary\steamapps\common\Dracu-Riot\dracuriot64.exe"#.into();
     cfg.playback.auto = true;
     cfg.playback.display = DisplayTarget::BorderlessFullscreen;
+    cfg.playback.language = PlaybackLanguage::Fixed(Language::SimplifiedChinese);
+    cfg.playback.bilingual = true;
+    cfg.playback.sub_language = Language::English;
     cfg.recording.display = DisplayTarget::size(1920, 1080).unwrap();
     cfg.recording.fps = 60;
     cfg.recording.capture_cursor = true;
@@ -924,12 +1050,15 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     let parsed = AppConfig::parse_toml(&toml_text).unwrap();
     assert_eq!(parsed, cfg);
 
-    // Partial TOML with comments, single-quoted Windows paths, and underscore ints.
+    // Partial/legacy TOML without playback language/bilingual keys fills safe defaults.
     let partial = r#"
         # partial override
         [general]
         language = "zh-CN" # trailing comment
         game_path = 'C:\Games\Dracu-Riot #1\dracuriot64.exe'
+
+        [playback]
+        auto = true
 
         [recording]
         display = "1080p"
@@ -940,6 +1069,13 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     "#;
     let partial_cfg = AppConfig::parse_toml(partial).unwrap();
     assert_eq!(partial_cfg.general.language, Language::SimplifiedChinese);
+    assert_eq!(partial_cfg.playback.language, PlaybackLanguage::Auto);
+    assert!(!partial_cfg.playback.bilingual);
+    assert_eq!(partial_cfg.playback.sub_language, Language::Japanese);
+    assert_eq!(
+        partial_cfg.resolve_subtitle(Language::SimplifiedChinese),
+        SubtitleConfig::new(Language::SimplifiedChinese, false, Language::Japanese)
+    );
     assert_eq!(
         partial_cfg.general.game_path,
         r"C:\Games\Dracu-Riot #1\dracuriot64.exe"
@@ -1065,6 +1201,11 @@ fn live_wasapi_loopback_captures_dracuriot_audio() {
         },
         speaker: "美羽".into(),
         text: "「早上好，佑斗」".into(),
+        subtitle: Some(SubtitleConfig::new(
+            Language::SimplifiedChinese,
+            false,
+            Language::Japanese,
+        )),
     }];
 
     let mut observer = AudioCheckObserver {
@@ -1085,6 +1226,11 @@ fn live_wasapi_loopback_captures_dracuriot_audio() {
                 width: 1920,
                 height: 1080,
             },
+            subtitle: SubtitleConfig::new(
+                Language::SimplifiedChinese,
+                false,
+                Language::Japanese,
+            ),
             recording: Some(RecordingHint::default()),
             runtime: RuntimeTuning::default(),
         },

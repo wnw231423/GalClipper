@@ -83,6 +83,7 @@ pub fn play_items(
         mode: options.mode,
         transition: options.transition,
         display: options.display,
+        subtitle: options.subtitle,
         recording: options.recording,
         runtime: options.runtime,
     };

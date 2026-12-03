@@ -5,6 +5,23 @@ edition = "2024"
 publish = false
 default-run = "galc"
 
+[features]
+default = ["gui"]
+gui = ["dep:gpui"]
+
+[[bin]]
+name = "galc"
+path = "src/bin/galc.rs"
+
+[[bin]]
+name = "probe-entry"
+path = "src/bin/probe-entry.rs"
+
+[[bin]]
+name = "galc-gui"
+path = "src/bin/galc-gui.rs"
+required-features = ["gui"]
+
 [[test]]
 name = "search"
 path = "agent/search_tests.rs"
@@ -13,7 +30,13 @@ path = "agent/search_tests.rs"
 name = "playback"
 path = "agent/playback_tests.rs"
 
+[[test]]
+name = "gui"
+path = "agent/gui_tests.rs"
+
 [dependencies]
 emote-psb = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gpui = { version = "0.2.2", optional = true }

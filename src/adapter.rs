@@ -1,4 +1,4 @@
-use crate::catalog::{CatalogWriter, Position};
+use crate::catalog::{CatalogWriter, Language, Position};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,90 @@ pub struct IndexSummary {
     pub lines: usize,
 }
 
+/// Selected primary subtitle language preference during playback and recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PlaybackLanguage {
+    #[default]
+    Auto,
+    Fixed(Language),
+}
+
+impl PlaybackLanguage {
+    /// Returns the canonical CLI / config identifier for this playback language setting.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fixed(lang) => lang.as_str(),
+        }
+    }
+
+    /// Resolves the effective primary language, falling back to `fallback` when set to `Auto`.
+    pub fn resolve(self, fallback: Language) -> Language {
+        match self {
+            Self::Auto => fallback,
+            Self::Fixed(lang) => lang,
+        }
+    }
+}
+
+impl fmt::Display for PlaybackLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PlaybackLanguage {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let normalized = value.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "auto" | "follow" | "default" => Ok(Self::Auto),
+            _ => value
+                .trim()
+                .parse::<Language>()
+                .map(Self::Fixed)
+                .map_err(|_| {
+                    format!("未知播放语言 {value}，可选 auto、ja、en、zh-CN、zh-TW")
+                }),
+        }
+    }
+}
+
+/// Resolved primary and optional secondary subtitle languages passed to the game adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct SubtitleConfig {
+    pub primary: Language,
+    pub secondary: Option<Language>,
+}
+
+impl SubtitleConfig {
+    /// Builds a validated [`SubtitleConfig`], suppressing duplicate secondary languages.
+    pub fn new(primary: Language, bilingual: bool, sub_language: Language) -> Self {
+        let secondary = if bilingual && sub_language != primary {
+            Some(sub_language)
+        } else {
+            None
+        };
+        Self { primary, secondary }
+    }
+
+    /// Formats a concise display label such as `zh-CN` or `zh-CN + ja`.
+    pub fn display_summary(self) -> String {
+        match self.secondary {
+            Some(sec) => format!("{} + {sec}", self.primary),
+            None => self.primary.to_string(),
+        }
+    }
+}
+
 /// One selected dialogue line scheduled for playback (and optional recording).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackItem {
     pub position: Position,
     pub speaker: String,
     pub text: String,
+    pub subtitle: Option<SubtitleConfig>,
 }
 
 #[derive(
@@ -273,6 +351,7 @@ pub struct PlaybackOptions {
     pub mode: PlaybackMode,
     pub transition: TransitionConfig,
     pub display: DisplayTarget,
+    pub subtitle: SubtitleConfig,
     pub recording: Option<RecordingHint>,
     pub runtime: RuntimeTuning,
 }
@@ -285,6 +364,7 @@ pub struct PlaybackPlan {
     pub mode: PlaybackMode,
     pub transition: TransitionConfig,
     pub display: DisplayTarget,
+    pub subtitle: SubtitleConfig,
     pub recording: Option<RecordingHint>,
     pub runtime: RuntimeTuning,
 }

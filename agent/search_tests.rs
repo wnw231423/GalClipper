@@ -42,6 +42,59 @@ fn selects_the_matching_translation_and_its_display_name() {
     assert!(search("incomplete", "美羽", "x", Language::Japanese).is_err());
 }
 
+const MULTI_SPEAKER_LINES: &str = "\
+m1.ks\t*s1\t1\t美羽・梓\t\t「いっしょに！」\tMiu and Azusa\tTogether!\t美羽・梓\t「一起！」\t美羽・梓\t「一起！」\n\
+m2.ks\t*s1\t2\tエリナ\t美羽・エリナ\t「えっ！？」\tMiu and Elina\tEh!?\t美羽・艾莉娜\t「哎！？」\t美羽・艾莉娜\t「哎！？」\n\
+m3.ks\t*s1\t3\t佑斗・莉音・美羽・梓\t\t「おおおーっ！」\tYuuto, Rio, Miu, and Azusa\tOhhh!\t佑斗・莉音・美羽・梓\t「哦哦哦！」\t佑斗・莉音・美羽・梓\t「哦哦哦！」\n\
+m4.ks\t*s1\t4\t隊員Ｃ\t兵馬・萌香・隊員Ｃ\t「了解！」\tHyoma, Moeka, and Team Member C\tRoger!\t兵马・萌香・队员Ｃ\t「明白！」\t兵馬・萌香・隊員Ｃ\t「明白！」\n\
+m5.ks\t*s1\t5\t警官Ａ（梓）\t警官Ａ\t「止まれ！」\tPoliceman A\tHalt!\t警察Ａ\t「站住！」\t警察Ａ\t「站住！」";
+
+#[test]
+fn matches_multi_speaker_lines_by_any_participant_without_false_positives() {
+    // Searching a single participant hits lines where multiple characters speak together.
+    let miu_ja = search(MULTI_SPEAKER_LINES, "美羽", "！", Language::Japanese).unwrap();
+    assert_eq!(miu_ja.len(), 3);
+    let azusa_ja = search(MULTI_SPEAKER_LINES, "梓", "！", Language::Japanese).unwrap();
+    assert_eq!(azusa_ja.len(), 2);
+    // `警官Ａ（梓）` must not be misattributed to `梓` alone.
+    assert!(azusa_ja.iter().all(|h| h.position.storage != "m5.ks"));
+
+    // Searching combined speaker string still works.
+    let duo_ja = search(MULTI_SPEAKER_LINES, "美羽・梓", "いっしょ", Language::Japanese).unwrap();
+    assert_eq!(duo_ja.len(), 1);
+
+    // Works across English comma + "and" formatting as well as localized names.
+    let en_azusa = search(MULTI_SPEAKER_LINES, "Azusa", "!", Language::English).unwrap();
+    assert_eq!(en_azusa.len(), 2);
+    let en_nicola_like =
+        search(MULTI_SPEAKER_LINES, "Team Member C", "Roger", Language::English).unwrap();
+    assert_eq!(en_nicola_like.len(), 1);
+    let cn_elina = search(MULTI_SPEAKER_LINES, "艾莉娜", "哎", Language::SimplifiedChinese).unwrap();
+    assert_eq!(cn_elina.len(), 1);
+}
+
+#[test]
+fn empty_speaker_searches_all_speakers_strictly_within_selected_language() {
+    // Empty/whitespace speaker searches across all speakers in literal mode.
+    let all_ja = search(LINES, "", "おは", Language::Japanese).unwrap();
+    assert_eq!(all_ja.len(), 3);
+    assert_eq!(all_ja[2].speaker, "梓");
+
+    let all_ws = search(LINES, "   ", "おは", Language::Japanese).unwrap();
+    assert_eq!(all_ws.len(), 3);
+
+    // Empty speaker also works with regex and stays strictly within the chosen language.
+    let cn_regex =
+        search_with_mode(MULTI_SPEAKER_LINES, "", "一起|明白", Language::SimplifiedChinese, SearchMode::Regex)
+            .unwrap();
+    assert_eq!(cn_regex.len(), 2);
+    assert!(
+        search_with_mode(MULTI_SPEAKER_LINES, "", "Together|Roger", Language::SimplifiedChinese, SearchMode::Regex)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn regex_search_matches_within_selected_language_without_crossing_languages() {
     // Regex alternation & anchors work within the chosen language.
