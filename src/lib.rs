@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod catalog;
 pub mod config;
+pub mod deps;
 pub mod favorites;
 pub mod games;
 pub mod gui_state;
@@ -10,10 +11,11 @@ pub mod selection;
 pub mod workflow;
 
 pub use adapter::{
-    DisplayTarget, GameAdapter, GameDescriptor, IndexSummary, NoopObserver, PlaybackEvent,
-    PlaybackItem, PlaybackLanguage, PlaybackMode, PlaybackObserver, PlaybackOptions,
-    PlaybackOutcome, PlaybackPlan, PlaybackSession, RecordingHint, RuntimeTuning, SubtitleConfig,
-    TransitionConfig, TransitionKind,
+    AdapterStatus, DisplayTarget, GameAdapter, GameCapabilities, GameDescriptor, GameOptionKind,
+    GameOptionSpec, GameOptionValues, IndexSummary, NoopObserver, OptionChoice, OptionCondition,
+    PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOptions, PlaybackOutcome,
+    PlaybackPlan, PlaybackSession, RecordingHint, RuntimeTuning, TransitionConfig, TransitionKind,
+    merge_option_defaults, option_is_visible, validate_option_values,
 };
 pub use catalog::{
     CatalogEntry, CatalogWriter, Language, Position, SearchHit, SearchMode, search,
@@ -22,6 +24,7 @@ pub use catalog::{
 pub use config::{
     AppConfig, EncodingConfig, GeneralConfig, PlaybackConfig, RecordingConfig, RuntimeConfig,
 };
+pub use deps::{FfmpegSource, ResolvedFfmpeg, resolve_ffmpeg, resolve_ffmpeg_with_roots};
 pub use favorites::{FavoriteEntry, FavoriteFolder, FavoritesStore};
 pub use games::{default_registry, dracuriot};
 pub use gui_state::{DialogueRow, TableSelection};

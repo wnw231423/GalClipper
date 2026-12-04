@@ -1,6 +1,6 @@
 use crate::adapter::{
-    GameAdapter, IndexSummary, PlaybackItem, PlaybackObserver, PlaybackOptions, PlaybackOutcome,
-    PlaybackPlan,
+    AdapterStatus, GameAdapter, IndexSummary, PlaybackItem, PlaybackObserver, PlaybackOptions,
+    PlaybackOutcome, PlaybackPlan,
 };
 use crate::catalog::CatalogWriter;
 use crate::config;
@@ -36,6 +36,13 @@ pub fn index_game(
     source_dir: &Path,
     output: &Path,
 ) -> Result<IndexSummary, Box<dyn Error>> {
+    if let AdapterStatus::Planned { note } = adapter.capabilities().status {
+        return Err(format!(
+            "[{}] 暂未接入：{note}",
+            adapter.descriptor().display_name
+        )
+        .into());
+    }
     let mut writer = CatalogWriter::create(output)?;
     let summary = adapter.index_scripts(source_dir, &mut writer)?;
     if summary.lines == 0 || writer.count() == 0 {
@@ -67,6 +74,14 @@ pub fn play_items(
     if items.is_empty() {
         return Err("没有需要播出的台词位置".into());
     }
+    if let AdapterStatus::Planned { note } = adapter.capabilities().status {
+        return Err(format!(
+            "[{}] 暂未接入：{note}",
+            adapter.descriptor().display_name
+        )
+        .into());
+    }
+    adapter.validate_runtime_options(&options.game_options)?;
     let executable = adapter.resolve_executable(explicit_game)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +98,8 @@ pub fn play_items(
         mode: options.mode,
         transition: options.transition,
         display: options.display,
-        subtitle: options.subtitle,
+        fallback_language: options.fallback_language,
+        game_options: options.game_options,
         recording: options.recording,
         runtime: options.runtime,
     };

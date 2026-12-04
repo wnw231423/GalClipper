@@ -1,8 +1,146 @@
 use crate::catalog::{CatalogWriter, Language, Position};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+/// Readiness state of a registered [`GameAdapter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdapterStatus {
+    #[default]
+    Ready,
+    Planned {
+        note: &'static str,
+    },
+}
+
+/// Capabilities declared by a [`GameAdapter`] (supported dialogue languages and readiness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameCapabilities {
+    pub supported_languages: &'static [Language],
+    pub status: AdapterStatus,
+}
+
+impl Default for GameCapabilities {
+    fn default() -> Self {
+        Self {
+            supported_languages: &[Language::Japanese],
+            status: AdapterStatus::Ready,
+        }
+    }
+}
+
+/// One selectable value for a [`GameOptionKind::Choice`] option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionChoice {
+    pub value: &'static str,
+    pub label: &'static str,
+}
+
+/// Type and allowed domain of one game-registered runtime option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameOptionKind {
+    Bool {
+        default: bool,
+    },
+    Choice {
+        choices: &'static [OptionChoice],
+        default: &'static str,
+    },
+}
+
+/// Display condition controlling when an option is relevant in UI/CLI forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionCondition {
+    pub key: &'static str,
+    pub equals: &'static str,
+}
+
+/// Schema entry describing a game-specific runtime configuration option registered by a [`GameAdapter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameOptionSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub kind: GameOptionKind,
+    pub show_in_toolbar: bool,
+    pub visible_when: Option<OptionCondition>,
+}
+
+impl GameOptionSpec {
+    /// Returns the default serialized string representation (`"true"`/`"false"` or choice `value`).
+    pub fn default_value(&self) -> String {
+        match self.kind {
+            GameOptionKind::Bool { default } => {
+                if default { "true" } else { "false" }.to_owned()
+            }
+            GameOptionKind::Choice { default, .. } => default.to_owned(),
+        }
+    }
+}
+
+/// Per-game key-value runtime option map passed to adapters and persisted under `[games.<id>]`.
+pub type GameOptionValues = BTreeMap<String, String>;
+
+/// Returns whether `spec` should currently be displayed given `values`.
+pub fn option_is_visible(spec: &GameOptionSpec, values: &GameOptionValues) -> bool {
+    let Some(cond) = spec.visible_when else {
+        return true;
+    };
+    values
+        .get(cond.key)
+        .is_some_and(|v| v == cond.equals)
+}
+
+/// Fills missing or unrecognized keys from `specs` defaults while preserving known overrides.
+pub fn merge_option_defaults(
+    specs: &[GameOptionSpec],
+    overrides: &GameOptionValues,
+) -> GameOptionValues {
+    let mut merged = GameOptionValues::new();
+    for spec in specs {
+        let value = overrides
+            .get(spec.key)
+            .cloned()
+            .unwrap_or_else(|| spec.default_value());
+        merged.insert(spec.key.to_owned(), value);
+    }
+    merged
+}
+
+/// Validates a [`GameOptionValues`] map against a slice of [`GameOptionSpec`] definitions.
+pub fn validate_option_values(
+    specs: &[GameOptionSpec],
+    values: &GameOptionValues,
+) -> Result<(), String> {
+    for (key, raw) in values {
+        let Some(spec) = specs.iter().find(|s| s.key == key) else {
+            return Err(format!("未知游戏选项：{key}"));
+        };
+        match spec.kind {
+            GameOptionKind::Bool { .. } => {
+                if raw != "true" && raw != "false" {
+                    return Err(format!(
+                        "游戏选项 {}（{key}）的值无效：{raw}，仅支持 true 或 false",
+                        spec.label
+                    ));
+                }
+            }
+            GameOptionKind::Choice { choices, .. } => {
+                if !choices.iter().any(|c| c.value == raw) {
+                    let allowed: Vec<_> = choices.iter().map(|c| c.value).collect();
+                    return Err(format!(
+                        "游戏选项 {}（{key}）的值无效：{raw}，可选：{}",
+                        spec.label,
+                        allowed.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Static metadata describing a supported game/engine adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,90 +159,13 @@ pub struct IndexSummary {
     pub lines: usize,
 }
 
-/// Selected primary subtitle language preference during playback and recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum PlaybackLanguage {
-    #[default]
-    Auto,
-    Fixed(Language),
-}
-
-impl PlaybackLanguage {
-    /// Returns the canonical CLI / config identifier for this playback language setting.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Fixed(lang) => lang.as_str(),
-        }
-    }
-
-    /// Resolves the effective primary language, falling back to `fallback` when set to `Auto`.
-    pub fn resolve(self, fallback: Language) -> Language {
-        match self {
-            Self::Auto => fallback,
-            Self::Fixed(lang) => lang,
-        }
-    }
-}
-
-impl fmt::Display for PlaybackLanguage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PlaybackLanguage {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let normalized = value.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "" | "auto" | "follow" | "default" => Ok(Self::Auto),
-            _ => value
-                .trim()
-                .parse::<Language>()
-                .map(Self::Fixed)
-                .map_err(|_| {
-                    format!("未知播放语言 {value}，可选 auto、ja、en、zh-CN、zh-TW")
-                }),
-        }
-    }
-}
-
-/// Resolved primary and optional secondary subtitle languages passed to the game adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub struct SubtitleConfig {
-    pub primary: Language,
-    pub secondary: Option<Language>,
-}
-
-impl SubtitleConfig {
-    /// Builds a validated [`SubtitleConfig`], suppressing duplicate secondary languages.
-    pub fn new(primary: Language, bilingual: bool, sub_language: Language) -> Self {
-        let secondary = if bilingual && sub_language != primary {
-            Some(sub_language)
-        } else {
-            None
-        };
-        Self { primary, secondary }
-    }
-
-    /// Formats a concise display label such as `zh-CN` or `zh-CN + ja`.
-    pub fn display_summary(self) -> String {
-        match self.secondary {
-            Some(sec) => format!("{} + {sec}", self.primary),
-            None => self.primary.to_string(),
-        }
-    }
-}
-
 /// One selected dialogue line scheduled for playback (and optional recording).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackItem {
     pub position: Position,
     pub speaker: String,
     pub text: String,
-    pub subtitle: Option<SubtitleConfig>,
+    pub language: Option<Language>,
 }
 
 #[derive(
@@ -346,12 +407,13 @@ impl Default for RuntimeTuning {
 }
 
 /// Playback configuration passed to [`crate::workflow::play_items`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlaybackOptions {
     pub mode: PlaybackMode,
     pub transition: TransitionConfig,
     pub display: DisplayTarget,
-    pub subtitle: SubtitleConfig,
+    pub fallback_language: Language,
+    pub game_options: GameOptionValues,
     pub recording: Option<RecordingHint>,
     pub runtime: RuntimeTuning,
 }
@@ -364,7 +426,8 @@ pub struct PlaybackPlan {
     pub mode: PlaybackMode,
     pub transition: TransitionConfig,
     pub display: DisplayTarget,
-    pub subtitle: SubtitleConfig,
+    pub fallback_language: Language,
+    pub game_options: GameOptionValues,
     pub recording: Option<RecordingHint>,
     pub runtime: RuntimeTuning,
 }
@@ -431,6 +494,30 @@ pub trait PlaybackSession {
 /// it in `src/games/mod.rs` to add support for a new game.
 pub trait GameAdapter: Send + Sync {
     fn descriptor(&self) -> GameDescriptor;
+
+    fn capabilities(&self) -> GameCapabilities {
+        GameCapabilities::default()
+    }
+
+    fn runtime_options(&self) -> &'static [GameOptionSpec] {
+        &[]
+    }
+
+    fn default_runtime_options(&self) -> GameOptionValues {
+        merge_option_defaults(self.runtime_options(), &GameOptionValues::new())
+    }
+
+    fn validate_runtime_options(&self, values: &GameOptionValues) -> Result<(), String> {
+        validate_option_values(self.runtime_options(), values)
+    }
+
+    fn format_runtime_summary(
+        &self,
+        _values: &GameOptionValues,
+        _fallback_language: Language,
+    ) -> Option<String> {
+        None
+    }
 
     fn matches_game_path(&self, path: &Path) -> bool {
         self.resolve_executable(Some(path)).is_ok()

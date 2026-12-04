@@ -1,9 +1,13 @@
 use crate::adapter::{
-    DisplayTarget, PlaybackLanguage, RecordingHint, RuntimeTuning, SubtitleConfig,
-    TransitionConfig, TransitionKind,
+    DisplayTarget, GameAdapter, GameOptionValues, RecordingHint, RuntimeTuning, TransitionConfig,
+    TransitionKind, merge_option_defaults,
 };
 use crate::catalog::Language;
+use crate::games::dracuriot::{
+    OPT_BILINGUAL, OPT_PLAY_LANGUAGE, OPT_SUB_LANGUAGE, PlaybackLanguage,
+};
 use crate::recorder::{DEFAULT_FPS, MAX_FPS, MIN_FPS};
+use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
@@ -47,9 +51,6 @@ pub struct PlaybackConfig {
     pub transition: TransitionKind,
     pub transition_ms: u32,
     pub display: DisplayTarget,
-    pub language: PlaybackLanguage,
-    pub bilingual: bool,
-    pub sub_language: Language,
 }
 
 impl Default for PlaybackConfig {
@@ -59,9 +60,6 @@ impl Default for PlaybackConfig {
             transition: TransitionKind::Crossfade,
             transition_ms: TransitionConfig::DEFAULT_DURATION_MS,
             display: DisplayTarget::Default,
-            language: PlaybackLanguage::Auto,
-            bilingual: false,
-            sub_language: Language::Japanese,
         }
     }
 }
@@ -86,7 +84,7 @@ impl Default for RecordingConfig {
             transition: TransitionKind::None,
             transition_ms: 0,
             capture_cursor: false,
-            ffmpeg_path: "ffmpeg".to_owned(),
+            ffmpeg_path: "auto".to_owned(),
         }
     }
 }
@@ -140,7 +138,7 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// Top-level user configuration persisted as TOML for CLI and future GUI settings.
+/// Top-level user configuration persisted as TOML for CLI and GUI settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct AppConfig {
     pub general: GeneralConfig,
@@ -148,6 +146,9 @@ pub struct AppConfig {
     pub recording: RecordingConfig,
     pub encoding: EncodingConfig,
     pub runtime: RuntimeConfig,
+    /// Per-game runtime option values keyed by adapter ID (`[games.<adapter_id>]`).
+    #[serde(default)]
+    pub game_options: BTreeMap<String, GameOptionValues>,
 }
 
 /// Returns the default configuration file path (`GALC_CONFIG` overrides `%LOCALAPPDATA%\GalClipper\config.toml`).
@@ -186,9 +187,22 @@ impl AppConfig {
         }
     }
 
-    pub fn resolve_subtitle(&self, fallback_language: Language) -> SubtitleConfig {
-        let primary = self.playback.language.resolve(fallback_language);
-        SubtitleConfig::new(primary, self.playback.bilingual, self.playback.sub_language)
+    /// Resolves effective runtime options for `adapter` by merging registered defaults with saved overrides.
+    pub fn game_options_for(&self, adapter: &dyn GameAdapter) -> GameOptionValues {
+        let id = adapter.descriptor().id;
+        match self.game_options.get(id) {
+            Some(saved) => merge_option_defaults(adapter.runtime_options(), saved),
+            None => adapter.default_runtime_options(),
+        }
+    }
+
+    /// Saves `values` for `adapter_id` into `self.game_options`.
+    pub fn set_game_options(&mut self, adapter_id: &str, values: GameOptionValues) {
+        if values.is_empty() {
+            self.game_options.remove(adapter_id);
+        } else {
+            self.game_options.insert(adapter_id.to_owned(), values);
+        }
     }
 
     /// Validates all configurable ranges and enum invariants.
@@ -219,9 +233,6 @@ impl AppConfig {
                 "recording.post_line_wait_ms 不能超过 {} 毫秒",
                 RecordingHint::MAX_POST_LINE_WAIT_MS
             ));
-        }
-        if self.recording.ffmpeg_path.trim().is_empty() {
-            return Err("recording.ffmpeg_path 不能为空".into());
         }
 
         validate_preset("encoding.capture_preset", &self.encoding.capture_preset)?;
@@ -268,6 +279,7 @@ impl AppConfig {
     pub fn parse_toml(content: &str) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut section: Option<String> = None;
+        let mut legacy_dracuriot = GameOptionValues::new();
         let stripped = content.trim_start_matches('\u{feff}');
 
         for (idx, raw_line) in stripped.lines().enumerate() {
@@ -286,6 +298,9 @@ impl AppConfig {
                     "general" | "playback" | "recording" | "encoding" | "runtime" => {
                         section = Some(name.to_owned());
                     }
+                    other if is_valid_game_section(other) => {
+                        section = Some(other.to_owned());
+                    }
                     other => {
                         return Err(format!("配置第 {line_no} 行存在未知配置段：[{other}]"));
                     }
@@ -302,7 +317,14 @@ impl AppConfig {
             }
             let value = parse_toml_value(raw_val, line_no)?;
             let sec = section.as_deref().unwrap_or("");
-            cfg.apply_key_value(sec, key, value, line_no)?;
+            cfg.apply_key_value(sec, key, value, line_no, &mut legacy_dracuriot)?;
+        }
+
+        if !legacy_dracuriot.is_empty() {
+            let entry = cfg.game_options.entry("dracuriot".to_owned()).or_default();
+            for (k, v) in legacy_dracuriot {
+                entry.entry(k).or_insert(v);
+            }
         }
 
         cfg.validate()?;
@@ -315,7 +337,16 @@ impl AppConfig {
         key: &str,
         value: TomlValue,
         line_no: usize,
+        legacy_dracuriot: &mut GameOptionValues,
     ) -> Result<(), String> {
+        if let Some(adapter_id) = section.strip_prefix("games.") {
+            self.game_options
+                .entry(adapter_id.to_owned())
+                .or_default()
+                .insert(key.to_owned(), value.into_option_string());
+            return Ok(());
+        }
+
         match (section, key) {
             ("general", "language") => {
                 self.general.language = value
@@ -352,19 +383,25 @@ impl AppConfig {
                     .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
             }
             ("playback", "language") => {
-                self.playback.language = value
+                let parsed: PlaybackLanguage = value
                     .into_string(key, line_no)?
                     .parse()
                     .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
+                legacy_dracuriot.insert(OPT_PLAY_LANGUAGE.to_owned(), parsed.as_str().to_owned());
             }
             ("playback", "bilingual") => {
-                self.playback.bilingual = value.into_bool(key, line_no)?;
+                let b = value.into_bool(key, line_no)?;
+                legacy_dracuriot.insert(
+                    OPT_BILINGUAL.to_owned(),
+                    if b { "true" } else { "false" }.to_owned(),
+                );
             }
             ("playback", "sub_language") => {
-                self.playback.sub_language = value
+                let parsed: Language = value
                     .into_string(key, line_no)?
                     .parse()
                     .map_err(|e| format!("配置第 {line_no} 行：{e}"))?;
+                legacy_dracuriot.insert(OPT_SUB_LANGUAGE.to_owned(), parsed.as_str().to_owned());
             }
 
             ("recording", "display") => {
@@ -471,12 +508,6 @@ impl AppConfig {
         let _ = writeln!(out, "transition_ms = {}", self.playback.transition_ms);
         let _ = writeln!(out, "# 窗口尺寸: default | fullscreen | 720p | 1080p | 1440p | 宽x高");
         let _ = writeln!(out, "display = {}", quote_toml_str(&self.playback.display.to_string()));
-        let _ = writeln!(out, "# 播放与录制主字幕语言: auto（跟随搜索/收藏语言）| ja | en | zh-CN | zh-TW");
-        let _ = writeln!(out, "language = {}", quote_toml_str(self.playback.language.as_str()));
-        let _ = writeln!(out, "# 是否默认开启双语字幕（播放与录制共用）");
-        let _ = writeln!(out, "bilingual = {}", self.playback.bilingual);
-        let _ = writeln!(out, "# 双语第二字幕语言: ja | en | zh-CN | zh-TW（与主字幕相同时自动退化为单语）");
-        let _ = writeln!(out, "sub_language = {}", quote_toml_str(self.playback.sub_language.as_str()));
 
         out.push_str("\n[recording]\n");
         let _ = writeln!(out, "# 录制窗口尺寸（1080p 在 1080p 屏幕下会自动使用无边框全屏）");
@@ -491,7 +522,7 @@ impl AppConfig {
         let _ = writeln!(out, "transition_ms = {}", self.recording.transition_ms);
         let _ = writeln!(out, "# 是否采集鼠标指针");
         let _ = writeln!(out, "capture_cursor = {}", self.recording.capture_cursor);
-        let _ = writeln!(out, "# ffmpeg 可执行文件路径（默认从 PATH 查找）");
+        let _ = writeln!(out, "# ffmpeg 可执行文件路径（auto 优先使用软件自带 deps/ffmpeg/ffmpeg.exe，也可填写自定义路径）");
         let _ = writeln!(out, "ffmpeg_path = {}", quote_toml_str(&self.recording.ffmpeg_path));
 
         out.push_str("\n[encoding]\n");
@@ -516,6 +547,20 @@ impl AppConfig {
         let _ = writeln!(out, "heartbeat_interval_ms = {}", self.runtime.heartbeat_interval_ms);
         let _ = writeln!(out, "# ffmpeg 进度汇报间隔（毫秒，20-2000，越小首帧检测越快）");
         let _ = writeln!(out, "ffmpeg_stats_period_ms = {}", self.runtime.ffmpeg_stats_period_ms);
+
+        for (adapter_id, opts) in &self.game_options {
+            if opts.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "\n[games.{adapter_id}]");
+            for (k, v) in opts {
+                if v == "true" || v == "false" {
+                    let _ = writeln!(out, "{k} = {v}");
+                } else {
+                    let _ = writeln!(out, "{k} = {}", quote_toml_str(v));
+                }
+            }
+        }
 
         out
     }
@@ -548,6 +593,16 @@ impl AppConfig {
         }
         Ok(())
     }
+}
+
+fn is_valid_game_section(name: &str) -> bool {
+    let Some(id) = name.strip_prefix("games.") else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn validate_preset(field: &str, preset: &str) -> Result<(), String> {
@@ -585,6 +640,14 @@ enum TomlValue {
 }
 
 impl TomlValue {
+    fn into_option_string(self) -> String {
+        match self {
+            Self::String(s) => s,
+            Self::Bool(b) => if b { "true" } else { "false" }.to_owned(),
+            Self::Integer(n) => n.to_string(),
+        }
+    }
+
     fn into_string(self, key: &str, line_no: usize) -> Result<String, String> {
         match self {
             Self::String(s) => Ok(s),

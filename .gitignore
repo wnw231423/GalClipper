@@ -1,2 +1,21 @@
-temp/
-target/
+# Rust / Cargo 构建产物
+/target/
+
+# 便携发布打包输出（由 tools/bundle_release.py --package 生成）
+/dist/
+
+# 本地内置第三方二进制依赖（如 ffmpeg.exe，仅保留目录说明文档）
+/deps/*
+!/deps/README.md
+
+# 本地临时测试、录屏样本与调试产物（见 agent/AGENT.md）
+/temp/
+
+# Python 字节码缓存（tools/ 脚本运行产生）
+__pycache__/
+*.py[cod]
+
+# 操作系统缩略图与目录元数据
+Thumbs.db
+Desktop.ini
+.DS_Store

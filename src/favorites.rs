@@ -26,7 +26,7 @@ impl FavoriteEntry {
             position: self.position.clone(),
             speaker: self.speaker.clone(),
             text: self.text.clone(),
-            subtitle: None,
+            language: Some(self.language),
         }
     }
 

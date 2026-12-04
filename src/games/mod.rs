@@ -1,4 +1,5 @@
 pub mod dracuriot;
+pub mod other;
 
 use crate::registry::GameRegistry;
 
@@ -6,5 +7,6 @@ use crate::registry::GameRegistry;
 pub fn default_registry() -> GameRegistry {
     let mut registry = GameRegistry::new();
     registry.register(Box::new(dracuriot::DracuRiotAdapter));
+    registry.register(Box::new(other::OtherGameAdapter));
     registry
 }

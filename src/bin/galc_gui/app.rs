@@ -4,17 +4,18 @@ use galclipper::config::default_config_path;
 use galclipper::favorites::{current_unix_ms, default_favorites_path};
 use galclipper::recorder::MAX_FPS;
 use galclipper::{
-    AppConfig, DialogueRow, FavoriteEntry, FavoritesStore, GameAdapter, GameDescriptor, Language,
-    PlaybackEvent, PlaybackLanguage, PlaybackMode, PlaybackObserver, PlaybackOptions,
-    PlaybackOutcome, RecorderOptions, RecordingHint, SearchMode, SegmentRecorder, SubtitleConfig,
-    TableSelection, TransitionKind, default_registry, search_with_mode, workflow,
+    AdapterStatus, AppConfig, DialogueRow, FavoriteEntry, FavoritesStore, GameAdapter,
+    GameCapabilities, GameDescriptor, GameOptionKind, GameOptionSpec, GameOptionValues, Language,
+    PlaybackEvent, PlaybackMode, PlaybackObserver, PlaybackOptions, PlaybackOutcome,
+    RecorderOptions, RecordingHint, SearchMode, SegmentRecorder, TableSelection, TransitionKind,
+    default_registry, option_is_visible, resolve_ffmpeg, search_with_mode, workflow,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Focusable,
     MouseButton, MouseDownEvent, PathPromptOptions, SharedString, Subscription,
     UniformListScrollHandle, Window, div, point, prelude::*, px, rgb, uniform_list,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,17 @@ struct AdapterInfo {
     id: String,
     display_name: String,
     engine: String,
+    capabilities: GameCapabilities,
+    runtime_options: &'static [GameOptionSpec],
+}
+
+fn language_label(lang: Language) -> &'static str {
+    match lang {
+        Language::Japanese => "日语 ja",
+        Language::SimplifiedChinese => "简中 zh-CN",
+        Language::TraditionalChinese => "繁中 zh-TW",
+        Language::English => "英语 en",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,12 +191,10 @@ struct SettingsDraft {
     language: Language,
     regex: bool,
     playback_auto: bool,
-    playback_language: PlaybackLanguage,
-    playback_bilingual: bool,
-    playback_sub_language: Language,
     playback_transition: TransitionKind,
     recording_transition: TransitionKind,
     capture_cursor: bool,
+    game_options: BTreeMap<String, GameOptionValues>,
 }
 
 pub struct GalClipperApp {
@@ -214,9 +224,7 @@ pub struct GalClipperApp {
 
     // Playback & recording toolbar state
     auto_mode: bool,
-    playback_language: PlaybackLanguage,
-    bilingual_enabled: bool,
-    sub_language: Language,
+    game_options: BTreeMap<String, GameOptionValues>,
     record_enabled: bool,
     record_dir_input: Entity<TextInput>,
     is_busy: bool,
@@ -248,17 +256,24 @@ impl Focusable for GalClipperApp {
 impl GalClipperApp {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let registry = default_registry();
-        let adapters: Vec<AdapterInfo> = registry
-            .list()
-            .map(|a| {
+        let (adapters, initial_game_options): (Vec<AdapterInfo>, BTreeMap<String, GameOptionValues>) = {
+            let mut list = Vec::new();
+            let mut opts = BTreeMap::new();
+            for a in registry.list() {
                 let d: GameDescriptor = a.descriptor();
-                AdapterInfo {
+                let caps = a.capabilities();
+                let specs = a.runtime_options();
+                opts.insert(d.id.to_owned(), BTreeMap::new());
+                list.push(AdapterInfo {
                     id: d.id.to_owned(),
                     display_name: d.display_name.to_owned(),
                     engine: d.engine.to_owned(),
-                }
-            })
-            .collect();
+                    capabilities: caps,
+                    runtime_options: specs,
+                });
+            }
+            (list, opts)
+        };
 
         let (config_path, config, cfg_err) = match default_config_path() {
             Ok(path) => match AppConfig::load_or_default(&path) {
@@ -267,6 +282,12 @@ impl GalClipperApp {
             },
             Err(err) => (None, AppConfig::default(), Some(err)),
         };
+
+        let mut resolved_game_options = initial_game_options;
+        for adapter in registry.list() {
+            let id = adapter.descriptor().id;
+            resolved_game_options.insert(id.to_owned(), config.game_options_for(adapter));
+        }
 
         let (favorites_path, favorites, fav_err) = match default_favorites_path() {
             Ok(path) => match FavoritesStore::load_or_default(&path) {
@@ -282,7 +303,10 @@ impl GalClipperApp {
                 .position(|a| a.id.eq_ignore_ascii_case(config.general.adapter.trim()))
                 .unwrap_or(0)
         } else {
-            0
+            adapters
+                .iter()
+                .position(|a| a.capabilities.status == AdapterStatus::Ready)
+                .unwrap_or(0)
         };
 
         let speaker_input =
@@ -300,7 +324,7 @@ impl GalClipperApp {
             recording_fps: cx.new(|cx| TextInput::new(cx, "15-60")),
             post_line_wait_ms: cx.new(|cx| TextInput::new(cx, "0-5000")),
             recording_transition_ms: cx.new(|cx| TextInput::new(cx, "0-10000")),
-            ffmpeg_path: cx.new(|cx| TextInput::new(cx, "ffmpeg")),
+            ffmpeg_path: cx.new(|cx| TextInput::new(cx, "auto（优先使用软件内置 deps/ffmpeg/ffmpeg.exe）")),
             capture_preset: cx.new(|cx| TextInput::new(cx, "ultrafast")),
             capture_crf: cx.new(|cx| TextInput::new(cx, "0-51")),
             capture_gop: cx.new(|cx| TextInput::new(cx, "1-600")),
@@ -337,12 +361,10 @@ impl GalClipperApp {
             language: config.general.language,
             regex: config.general.regex,
             playback_auto: config.playback.auto,
-            playback_language: config.playback.language,
-            playback_bilingual: config.playback.bilingual,
-            playback_sub_language: config.playback.sub_language,
             playback_transition: config.playback.transition,
             recording_transition: config.recording.transition,
             capture_cursor: config.recording.capture_cursor,
+            game_options: resolved_game_options.clone(),
         };
 
         let (status_message, status_tone) = match (cfg_err, fav_err) {
@@ -353,17 +375,29 @@ impl GalClipperApp {
             ),
         };
 
+        let initial_lang = adapters
+            .get(selected_adapter_idx)
+            .map(|a| {
+                if a.capabilities
+                    .supported_languages
+                    .contains(&config.general.language)
+                {
+                    config.general.language
+                } else {
+                    a.capabilities.supported_languages[0]
+                }
+            })
+            .unwrap_or(config.general.language);
+
         let mut app = Self {
             focus_handle: cx.focus_handle(),
             adapters,
             selected_adapter_idx,
             config_path,
-            search_language: config.general.language,
+            search_language: initial_lang,
             search_regex: config.general.regex,
             auto_mode: config.playback.auto,
-            playback_language: config.playback.language,
-            bilingual_enabled: config.playback.bilingual,
-            sub_language: config.playback.sub_language,
+            game_options: resolved_game_options,
             config,
             favorites_path,
             favorites,
@@ -393,23 +427,61 @@ impl GalClipperApp {
         app
     }
 
+    fn current_adapter(&self) -> Option<&AdapterInfo> {
+        self.adapters.get(self.selected_adapter_idx)
+    }
+
     fn current_adapter_id(&self) -> Option<&str> {
-        self.adapters
-            .get(self.selected_adapter_idx)
-            .map(|a| a.id.as_str())
+        self.current_adapter().map(|a| a.id.as_str())
     }
 
     fn current_adapter_name(&self) -> &str {
-        self.adapters
-            .get(self.selected_adapter_idx)
+        self.current_adapter()
             .map(|a| a.display_name.as_str())
             .unwrap_or("未找到游戏适配器")
     }
 
+    fn current_adapter_status(&self) -> AdapterStatus {
+        self.current_adapter()
+            .map(|a| a.capabilities.status)
+            .unwrap_or(AdapterStatus::Ready)
+    }
+
+    fn select_adapter(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.adapters.len() {
+            return;
+        }
+        self.selected_adapter_idx = idx;
+        self.search_rows.clear();
+        self.search_selection.clear();
+        self.drag_insert_before = None;
+        if let Some(info) = self.adapters.get(idx) {
+            if !info
+                .capabilities
+                .supported_languages
+                .contains(&self.search_language)
+            {
+                self.search_language = info.capabilities.supported_languages[0];
+            }
+            if matches!(info.capabilities.status, AdapterStatus::Planned { .. }) {
+                if matches!(self.active_view, ActiveView::Favorites(_)) {
+                    self.active_view = ActiveView::Search;
+                }
+            } else {
+                self.preload_catalog();
+            }
+        }
+        cx.notify();
+    }
+
     fn preload_catalog(&mut self) {
-        let Some(adapter_id) = self.current_adapter_id().map(str::to_owned) else {
+        let Some(info) = self.current_adapter() else {
             return;
         };
+        if matches!(info.capabilities.status, AdapterStatus::Planned { .. }) {
+            return;
+        }
+        let adapter_id = info.id.clone();
         if let Err(err) = self.ensure_catalog_loaded(&adapter_id) {
             self.status_message = err;
             self.status_tone = StatusTone::Error;
@@ -626,37 +698,32 @@ impl GalClipperApp {
         } else {
             None
         };
-        let playback_language = self.playback_language;
-        let bilingual_enabled = self.bilingual_enabled;
-        let sub_language = self.sub_language;
-        let default_subtitle = SubtitleConfig::new(
-            playback_language.resolve(rows[0].language),
-            bilingual_enabled,
-            sub_language,
-        );
-        let sub_hint = default_subtitle.display_summary();
-        let items: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                let mut item = r.to_playback_item();
-                item.subtitle = Some(SubtitleConfig::new(
-                    playback_language.resolve(r.language),
-                    bilingual_enabled,
-                    sub_language,
-                ));
-                item
-            })
-            .collect();
+        let registry = default_registry();
+        let adapter_ref = registry.find(&adapter_id);
+        let fallback_language = rows[0].language;
+        let game_options = self
+            .game_options
+            .get(&adapter_id)
+            .cloned()
+            .unwrap_or_else(|| adapter_ref.map(|a| a.default_runtime_options()).unwrap_or_default());
+        let option_hint = adapter_ref
+            .and_then(|a| a.format_runtime_summary(&game_options, fallback_language))
+            .map(|s| format!("，{s}"))
+            .unwrap_or_default();
+        let items: Vec<_> = rows.iter().map(DialogueRow::to_playback_item).collect();
         let total = items.len();
         let auto = self.auto_mode;
 
         let progress = Arc::new(Mutex::new(JobProgress {
             message: if record {
-                format!("准备自动播放并录制 {total} 条台词（字幕：{sub_hint}）...")
+                format!("准备自动播放并录制 {total} 条台词{option_hint}...")
             } else if preview_single {
-                format!("正在快速预览台词（字幕：{sub_hint}）：[{}] {}", rows[0].speaker, rows[0].text)
+                format!(
+                    "正在快速预览台词{}：[{}] {}",
+                    option_hint, rows[0].speaker, rows[0].text
+                )
             } else {
-                format!("正在启动游戏播放 {total} 条台词（字幕：{sub_hint}）...")
+                format!("正在启动游戏播放 {total} 条台词{option_hint}...")
             },
             tone: Some(StatusTone::Info),
             finished: false,
@@ -698,7 +765,8 @@ impl GalClipperApp {
                             mode: PlaybackMode::Automated,
                             transition: config.recording_transition(),
                             display: config.recording.display,
-                            subtitle: default_subtitle,
+                            fallback_language,
+                            game_options,
                             recording: Some(RecordingHint {
                                 post_line_wait_ms: config.recording.post_line_wait_ms,
                             }),
@@ -740,7 +808,8 @@ impl GalClipperApp {
                             mode,
                             transition: config.playback_transition(),
                             display: config.playback.display,
-                            subtitle: default_subtitle,
+                            fallback_language,
+                            game_options,
                             recording: None,
                             runtime,
                         },
@@ -1234,16 +1303,20 @@ impl GalClipperApp {
 
     fn sync_settings_inputs_from_config(&mut self, cx: &mut Context<Self>) {
         let c = &self.config;
+        let registry = default_registry();
+        let mut draft_game_options = BTreeMap::new();
+        for adapter in registry.list() {
+            let id = adapter.descriptor().id;
+            draft_game_options.insert(id.to_owned(), c.game_options_for(adapter));
+        }
         self.settings_draft = SettingsDraft {
             language: c.general.language,
             regex: c.general.regex,
             playback_auto: c.playback.auto,
-            playback_language: c.playback.language,
-            playback_bilingual: c.playback.bilingual,
-            playback_sub_language: c.playback.sub_language,
             playback_transition: c.playback.transition,
             recording_transition: c.recording.transition,
             capture_cursor: c.recording.capture_cursor,
+            game_options: draft_game_options,
         };
         let s = &self.settings_inputs;
         let pairs: [(&Entity<TextInput>, String); 21] = [
@@ -1295,9 +1368,6 @@ impl GalClipperApp {
         cfg.general.game_path = read(&self.settings_inputs.game_path);
 
         cfg.playback.auto = self.settings_draft.playback_auto;
-        cfg.playback.language = self.settings_draft.playback_language;
-        cfg.playback.bilingual = self.settings_draft.playback_bilingual;
-        cfg.playback.sub_language = self.settings_draft.playback_sub_language;
         cfg.playback.transition = self.settings_draft.playback_transition;
         cfg.playback.transition_ms =
             parse_u32(&self.settings_inputs.playback_transition_ms, "播放转场耗时")?;
@@ -1336,6 +1406,18 @@ impl GalClipperApp {
         cfg.runtime.ffmpeg_stats_period_ms =
             parse_u32(&self.settings_inputs.ffmpeg_stats_period_ms, "ffmpeg 进度周期")?;
 
+        let registry = default_registry();
+        for adapter in registry.list() {
+            if adapter.runtime_options().is_empty() {
+                continue;
+            }
+            let id = adapter.descriptor().id;
+            if let Some(opts) = self.settings_draft.game_options.get(id) {
+                adapter.validate_runtime_options(opts)?;
+                cfg.set_game_options(id, opts.clone());
+            }
+        }
+
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1355,9 +1437,12 @@ impl GalClipperApp {
                 self.search_language = cfg.general.language;
                 self.search_regex = cfg.general.regex;
                 self.auto_mode = cfg.playback.auto;
-                self.playback_language = cfg.playback.language;
-                self.bilingual_enabled = cfg.playback.bilingual;
-                self.sub_language = cfg.playback.sub_language;
+                let registry = default_registry();
+                for adapter in registry.list() {
+                    let id = adapter.descriptor().id;
+                    self.game_options
+                        .insert(id.to_owned(), cfg.game_options_for(adapter));
+                }
                 self.set_status(
                     format!("配置已保存至 {}", path.display()),
                     StatusTone::Success,
@@ -1377,9 +1462,12 @@ impl GalClipperApp {
                 self.search_language = cfg.general.language;
                 self.search_regex = cfg.general.regex;
                 self.auto_mode = cfg.playback.auto;
-                self.playback_language = cfg.playback.language;
-                self.bilingual_enabled = cfg.playback.bilingual;
-                self.sub_language = cfg.playback.sub_language;
+                let registry = default_registry();
+                for adapter in registry.list() {
+                    let id = adapter.descriptor().id;
+                    self.game_options
+                        .insert(id.to_owned(), cfg.game_options_for(adapter));
+                }
                 self.config = cfg;
                 self.sync_settings_inputs_from_config(cx);
                 self.set_status("已重新加载配置文件", StatusTone::Success, cx);
@@ -1441,6 +1529,62 @@ impl GalClipperApp {
                             .child(format!("{adapter_name} · {adapter_engine}")),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child("游戏"),
+                    )
+                    .children(self.adapters.iter().enumerate().map(|(idx, info)| {
+                        let active = idx == self.selected_adapter_idx;
+                        let is_planned =
+                            matches!(info.capabilities.status, AdapterStatus::Planned { .. });
+                        div()
+                            .id(SharedString::from(format!("sidebar-game-{}", info.id)))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(active, |this| {
+                                this.bg(rgb(theme::BG_ROW_SELECTED))
+                                    .text_color(rgb(0xffffff))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                            })
+                            .when(!active, |this| {
+                                this.text_color(rgb(theme::TEXT_PRIMARY))
+                                    .hover(|s| s.bg(rgb(theme::BG_ROW_HOVER)))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_adapter(idx, cx);
+                            }))
+                            .child(div().flex_1().truncate().child(info.display_name.clone()))
+                            .when(is_planned, |this| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(8.))
+                                        .bg(rgb(theme::BG_SURFACE))
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("TODO"),
+                                )
+                            })
+                    })),
+            )
+            .child(theme::separator_h())
             .child(
                 div()
                     .flex()
@@ -1575,12 +1719,10 @@ impl GalClipperApp {
     }
 
     fn render_search_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let langs = [
-            (Language::Japanese, "日语 ja"),
-            (Language::SimplifiedChinese, "简中 zh-CN"),
-            (Language::TraditionalChinese, "繁中 zh-TW"),
-            (Language::English, "英语 en"),
-        ];
+        let supported_langs: Vec<Language> = self
+            .current_adapter()
+            .map(|a| a.capabilities.supported_languages.to_vec())
+            .unwrap_or_else(|| vec![Language::Japanese]);
 
         div()
             .w_full()
@@ -1596,30 +1738,6 @@ impl GalClipperApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when(self.adapters.len() > 1, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .children(self.adapters.iter().enumerate().map(|(idx, info)| {
-                                    let active = idx == self.selected_adapter_idx;
-                                    theme::pill_button(
-                                        SharedString::from(format!("adapter-pill-{}", info.id)),
-                                        info.display_name.clone(),
-                                        active,
-                                        false,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_adapter_idx = idx;
-                                        this.search_rows.clear();
-                                        this.search_selection.clear();
-                                        this.preload_catalog();
-                                        cx.notify();
-                                    }))
-                                })),
-                        )
-                    })
                     .child(div().w(px(210.)).child(self.speaker_input.clone()))
                     .child(div().flex_1().child(self.keyword_input.clone()))
                     .child(
@@ -1651,10 +1769,10 @@ impl GalClipperApp {
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .child("搜索语言："),
                             )
-                            .children(langs.into_iter().map(|(lang, label)| {
+                            .children(supported_langs.into_iter().map(|lang| {
                                 theme::pill_button(
                                     SharedString::from(format!("search-lang-{}", lang.as_str())),
-                                    label,
+                                    language_label(lang),
                                     self.search_language == lang,
                                     false,
                                 )
@@ -1946,102 +2064,113 @@ impl GalClipperApp {
                             ),
                     ),
             )
-            .child({
-                let play_lang_choices = [
-                    (PlaybackLanguage::Auto, "跟随搜索/收藏"),
-                    (PlaybackLanguage::Fixed(Language::Japanese), "ja"),
-                    (PlaybackLanguage::Fixed(Language::SimplifiedChinese), "zh-CN"),
-                    (PlaybackLanguage::Fixed(Language::TraditionalChinese), "zh-TW"),
-                    (PlaybackLanguage::Fixed(Language::English), "en"),
-                ];
-                let sub_lang_choices = [
-                    (Language::Japanese, "ja"),
-                    (Language::SimplifiedChinese, "zh-CN"),
-                    (Language::TraditionalChinese, "zh-TW"),
-                    (Language::English, "en"),
-                ];
-                let same_sub_hint = self.bilingual_enabled
-                    && matches!(self.playback_language, PlaybackLanguage::Fixed(p) if p == self.sub_language);
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("播放语言："),
-                            )
-                            .children(play_lang_choices.into_iter().map(|(choice, label)| {
-                                theme::pill_button(
-                                    SharedString::from(format!("tb-play-lang-{}", choice.as_str())),
-                                    label,
-                                    self.playback_language == choice,
-                                    false,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.playback_language = choice;
-                                    cx.notify();
-                                }))
-                            })),
-                    )
-                    .child(
-                        theme::pill_button(
-                            "btn-toggle-bilingual",
-                            if self.bilingual_enabled {
-                                "双语字幕：开"
-                            } else {
-                                "双语字幕：关"
-                            },
-                            self.bilingual_enabled,
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bilingual_enabled = !this.bilingual_enabled;
-                            cx.notify();
-                        })),
-                    )
-                    .when(self.bilingual_enabled, |this| {
-                        this.child(
+            .when_some(
+                {
+                    let adapter = self.current_adapter().cloned();
+                    adapter.and_then(|info| {
+                        let current_vals = self
+                            .game_options
+                            .get(&info.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let visible_specs: Vec<&GameOptionSpec> = info
+                            .runtime_options
+                            .iter()
+                            .filter(|spec| {
+                                spec.show_in_toolbar && option_is_visible(spec, &current_vals)
+                            })
+                            .collect();
+                        if visible_specs.is_empty() {
+                            return None;
+                        }
+                        let mut controls: Vec<AnyElement> = Vec::with_capacity(visible_specs.len());
+                        for spec in visible_specs {
+                            let adapter_id = info.id.clone();
+                            let opt_key = spec.key;
+                            let current_val = current_vals
+                                .get(opt_key)
+                                .cloned()
+                                .unwrap_or_else(|| spec.default_value());
+                            match spec.kind {
+                                GameOptionKind::Bool { .. } => {
+                                    let is_on = current_val == "true";
+                                    let next_val = if is_on { "false" } else { "true" };
+                                    controls.push(
+                                        theme::pill_button(
+                                            SharedString::from(format!(
+                                                "tb-gopt-{}-{opt_key}",
+                                                adapter_id
+                                            )),
+                                            SharedString::from(format!(
+                                                "{}：{}",
+                                                spec.label,
+                                                if is_on { "开" } else { "关" }
+                                            )),
+                                            is_on,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.game_options
+                                                .entry(adapter_id.clone())
+                                                .or_default()
+                                                .insert(opt_key.to_owned(), next_val.to_owned());
+                                            cx.notify();
+                                        }))
+                                        .into_any_element(),
+                                    );
+                                }
+                                GameOptionKind::Choice { choices, .. } => {
+                                    controls.push(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                                    .child(format!("{}：", spec.label)),
+                                            )
+                                            .children(choices.iter().map(|choice| {
+                                                let adapter_id = adapter_id.clone();
+                                                let choice_val = choice.value;
+                                                theme::pill_button(
+                                                    SharedString::from(format!(
+                                                        "tb-gopt-{}-{opt_key}-{choice_val}",
+                                                        adapter_id
+                                                    )),
+                                                    choice.label,
+                                                    current_val == choice_val,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.game_options
+                                                        .entry(adapter_id.clone())
+                                                        .or_default()
+                                                        .insert(
+                                                            opt_key.to_owned(),
+                                                            choice_val.to_owned(),
+                                                        );
+                                                    cx.notify();
+                                                }))
+                                            }))
+                                            .into_any_element(),
+                                    );
+                                }
+                            }
+                        }
+                        Some(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child("第二字幕："),
-                                )
-                                .children(sub_lang_choices.into_iter().map(|(lang, label)| {
-                                    theme::pill_button(
-                                        SharedString::from(format!("tb-sub-lang-{}", lang.as_str())),
-                                        label,
-                                        self.sub_language == lang,
-                                        false,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.sub_language = lang;
-                                        cx.notify();
-                                    }))
-                                }))
-                                .when(same_sub_hint, |d| {
-                                    d.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("（与主字幕相同时自动单语）"),
-                                    )
-                                }),
+                                .gap_2()
+                                .children(controls),
                         )
                     })
-            })
+                },
+                |this, bar| this.child(bar),
+            )
             .when(self.record_enabled, |this| {
                 this.child(
                     div()
@@ -2612,7 +2741,7 @@ impl GalClipperApp {
                 .into_any_element()
         };
 
-        let section_box = |title: &'static str, rows: Vec<AnyElement>| -> AnyElement {
+        let section_box = |title: SharedString, rows: Vec<AnyElement>| -> AnyElement {
             div()
                 .w_full()
                 .p_3()
@@ -2633,6 +2762,103 @@ impl GalClipperApp {
                 .children(rows)
                 .into_any_element()
         };
+
+        let ffmpeg_configured = self.settings_inputs.ffmpeg_path.read(cx).value();
+        let ffmpeg_resolved = resolve_ffmpeg(&ffmpeg_configured);
+        let ready_adapters: Vec<AdapterInfo> = self
+            .adapters
+            .iter()
+            .filter(|a| {
+                a.capabilities.status == AdapterStatus::Ready && !a.runtime_options.is_empty()
+            })
+            .cloned()
+            .collect();
+        let dynamic_game_sections: Vec<AnyElement> = ready_adapters
+            .into_iter()
+            .map(|info| {
+                let current_vals = self
+                    .settings_draft
+                    .game_options
+                    .get(&info.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut rows = Vec::new();
+                for spec in info.runtime_options {
+                    let adapter_id = info.id.clone();
+                    let opt_key = spec.key;
+                    let current_val = current_vals
+                        .get(opt_key)
+                        .cloned()
+                        .unwrap_or_else(|| spec.default_value());
+                    let control: AnyElement = match spec.kind {
+                        GameOptionKind::Bool { .. } => {
+                            let is_on = current_val == "true";
+                            let next_val = if is_on { "false" } else { "true" };
+                            theme::pill_button(
+                                SharedString::from(format!("cfg-gopt-{}-{opt_key}", adapter_id)),
+                                if is_on { "开启" } else { "关闭" },
+                                is_on,
+                               false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings_draft
+                                    .game_options
+                                    .entry(adapter_id.clone())
+                                    .or_default()
+                                    .insert(opt_key.to_owned(), next_val.to_owned());
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                        }
+                        GameOptionKind::Choice { choices, .. } => div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(choices.iter().map(|choice| {
+                                let adapter_id = adapter_id.clone();
+                                let choice_val = choice.value;
+                                theme::pill_button(
+                                    SharedString::from(format!(
+                                        "cfg-gopt-{}-{opt_key}-{choice_val}",
+                                        adapter_id
+                                    )),
+                                    choice.label,
+                                    current_val == choice_val,
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.settings_draft
+                                        .game_options
+                                        .entry(adapter_id.clone())
+                                        .or_default()
+                                        .insert(opt_key.to_owned(), choice_val.to_owned());
+                                    cx.notify();
+                                }))
+                            }))
+                            .into_any_element(),
+                    };
+                    rows.push(setting_row(
+                        SharedString::from(format!("{} ({opt_key})", spec.label)),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(control)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(spec.description),
+                            )
+                            .into_any_element(),
+                    ));
+                }
+                section_box(
+                    SharedString::from(format!("{} 专属选项 [games.{}]", info.display_name, info.id)),
+                    rows,
+                )
+            })
+            .collect();
 
         div()
             .flex_1()
@@ -2706,7 +2932,7 @@ impl GalClipperApp {
                     .flex_col()
                     .gap_3()
                     .child(section_box(
-                        "常规设置 [general]",
+                        "常规设置 [general]".into(),
                         vec![
                             setting_row(
                                 "默认搜索语言".into(),
@@ -2764,7 +2990,7 @@ impl GalClipperApp {
                         ],
                     ))
                     .child(section_box(
-                        "播放与字幕 [playback]",
+                        "普通播放 [playback]".into(),
                         vec![
                             setting_row(
                                 "启动即自动连续播放 (auto)".into(),
@@ -2780,77 +3006,6 @@ impl GalClipperApp {
                                     cx.notify();
                                 }))
                                 .into_any_element(),
-                            ),
-                            setting_row(
-                                "播放主字幕语言 (language)".into(),
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .children(
-                                        [
-                                            (PlaybackLanguage::Auto, "跟随搜索/收藏 (auto)"),
-                                            (PlaybackLanguage::Fixed(Language::Japanese), "ja"),
-                                            (PlaybackLanguage::Fixed(Language::SimplifiedChinese), "zh-CN"),
-                                            (PlaybackLanguage::Fixed(Language::TraditionalChinese), "zh-TW"),
-                                            (PlaybackLanguage::Fixed(Language::English), "en"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(choice, label)| {
-                                            theme::pill_button(
-                                                SharedString::from(format!(
-                                                    "cfg-pb-lang-{}",
-                                                    choice.as_str()
-                                                )),
-                                                label,
-                                                self.settings_draft.playback_language == choice,
-                                                false,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.settings_draft.playback_language = choice;
-                                                cx.notify();
-                                            }))
-                                        }),
-                                    )
-                                    .into_any_element(),
-                            ),
-                            setting_row(
-                                "默认启用双语字幕 (bilingual)".into(),
-                                theme::pill_button(
-                                    "cfg-pb-bilingual",
-                                    if self.settings_draft.playback_bilingual {
-                                        "开启"
-                                    } else {
-                                        "关闭"
-                                    },
-                                    self.settings_draft.playback_bilingual,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_draft.playback_bilingual =
-                                        !this.settings_draft.playback_bilingual;
-                                    cx.notify();
-                                }))
-                                .into_any_element(),
-                            ),
-                            setting_row(
-                                "双语第二字幕语言 (sub_language)".into(),
-                                div()
-                                    .flex()
-                                    .gap_1p5()
-                                    .children(langs.into_iter().map(|(lang, label)| {
-                                        theme::pill_button(
-                                            SharedString::from(format!("cfg-pb-sub-{label}")),
-                                            label,
-                                            self.settings_draft.playback_sub_language == lang,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings_draft.playback_sub_language = lang;
-                                            cx.notify();
-                                        }))
-                                    }))
-                                    .into_any_element(),
                             ),
                             setting_row(
                                 "窗口尺寸预设与自定义".into(),
@@ -2908,7 +3063,7 @@ impl GalClipperApp {
                         ],
                     ))
                     .child(section_box(
-                        "视频录制 [recording]",
+                        "视频录制 [recording]".into(),
                         vec![
                             setting_row(
                                 "录制窗口尺寸（1080p 屏下自动无边框全屏）".into(),
@@ -2977,32 +3132,48 @@ impl GalClipperApp {
                                 "采集鼠标指针 / ffmpeg 路径".into(),
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap_1()
                                     .child(
-                                        theme::pill_button(
-                                            "cfg-rec-cursor",
-                                            if self.settings_draft.capture_cursor {
-                                                "录制鼠标"
-                                            } else {
-                                                "隐藏鼠标"
-                                            },
-                                            self.settings_draft.capture_cursor,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.settings_draft.capture_cursor =
-                                                !this.settings_draft.capture_cursor;
-                                            cx.notify();
-                                        })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                theme::pill_button(
+                                                    "cfg-rec-cursor",
+                                                    if self.settings_draft.capture_cursor {
+                                                        "录制鼠标"
+                                                    } else {
+                                                        "隐藏鼠标"
+                                                    },
+                                                    self.settings_draft.capture_cursor,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings_draft.capture_cursor =
+                                                        !this.settings_draft.capture_cursor;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(div().flex_1().child(self.settings_inputs.ffmpeg_path.clone())),
                                     )
-                                    .child(div().flex_1().child(self.settings_inputs.ffmpeg_path.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!(
+                                                "实际使用：{}（{}）",
+                                                ffmpeg_resolved.path.display(),
+                                                ffmpeg_resolved.source.label()
+                                            )),
+                                    )
                                     .into_any_element(),
                             ),
                         ],
                     ))
                     .child(section_box(
-                        "编码参数 [encoding]",
+                        "编码参数 [encoding]".into(),
                         vec![
                             setting_row(
                                 "采集阶段 (preset / crf / gop)".into(),
@@ -3027,7 +3198,7 @@ impl GalClipperApp {
                         ],
                     ))
                     .child(section_box(
-                        "运行时与超时 [runtime]",
+                        "运行时与超时 [runtime]".into(),
                         vec![
                             setting_row(
                                 "启动 / 窗口探测 / 首帧超时 (秒)".into(),
@@ -3051,7 +3222,8 @@ impl GalClipperApp {
                                     .into_any_element(),
                             ),
                         ],
-                    )),
+                    ))
+                    .children(dynamic_game_sections),
             )
     }
 
@@ -3440,6 +3612,104 @@ impl GalClipperApp {
         )
     }
 
+    fn render_planned_game_view(
+        &self,
+        note: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let info = self.current_adapter();
+        let name = info
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| "其他游戏".into());
+        let engine = info.map(|a| a.engine.clone()).unwrap_or_default();
+        let first_ready_idx = self
+            .adapters
+            .iter()
+            .position(|a| a.capabilities.status == AdapterStatus::Ready);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .w(px(540.))
+                    .p_6()
+                    .rounded_lg()
+                    .bg(rgb(theme::BG_SURFACE_ALT))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_DEFAULT))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(format!("{name}（TODO）")),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::BG_SURFACE))
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(engine),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(note),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(theme::BG_SURFACE))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_DEFAULT))
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("架构说明：不同游戏在语言种类、双语字幕与引擎启动参数上差异较大。通用框架只负责搜索、收藏、多选编排与独立录屏，具体游戏通过 GameAdapter::capabilities 与 runtime_options 自主声明支持语言与专属运行时选项。"),
+                    )
+                    .when_some(first_ready_idx, |this, target_idx| {
+                        let target_name = self.adapters[target_idx].display_name.clone();
+                        this.child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    theme::action_button(
+                                        "btn-back-ready-game",
+                                        SharedString::from(format!("切换回 {target_name}")),
+                                        theme::ACCENT_BLUE,
+                                        theme::ACCENT_BLUE,
+                                        0xffffff,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_adapter(target_idx, cx);
+                                    })),
+                                ),
+                        )
+                    }),
+            )
+    }
+
     fn render_status_bar(&self) -> impl IntoElement {
         let color = match self.status_tone {
             StatusTone::Info => theme::TEXT_SECONDARY,
@@ -3477,26 +3747,32 @@ impl Render for GalClipperApp {
         let rows = self.current_rows();
         let rows_len = rows.len();
 
-        let main_content: AnyElement = match self.active_view.clone() {
-            ActiveView::Search => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(self.render_search_header(cx))
-                .child(self.render_action_toolbar(rows_len, cx))
-                .child(self.render_table(rows, cx))
-                .into_any_element(),
-            ActiveView::Favorites(folder_id) => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(self.render_favorite_header(&folder_id, cx))
-                .child(self.render_action_toolbar(rows_len, cx))
-                .child(self.render_table(rows, cx))
-                .into_any_element(),
-            ActiveView::Settings => self.render_settings(cx).into_any_element(),
+        let main_content: AnyElement = if matches!(self.active_view, ActiveView::Settings) {
+            self.render_settings(cx).into_any_element()
+        } else if let AdapterStatus::Planned { note } = self.current_adapter_status() {
+            self.render_planned_game_view(note, cx).into_any_element()
+        } else {
+            match self.active_view.clone() {
+                ActiveView::Search => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_search_header(cx))
+                    .child(self.render_action_toolbar(rows_len, cx))
+                    .child(self.render_table(rows, cx))
+                    .into_any_element(),
+                ActiveView::Favorites(folder_id) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_favorite_header(&folder_id, cx))
+                    .child(self.render_action_toolbar(rows_len, cx))
+                    .child(self.render_table(rows, cx))
+                    .into_any_element(),
+                ActiveView::Settings => self.render_settings(cx).into_any_element(),
+            }
         };
 
         div()

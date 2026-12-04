@@ -1,4 +1,4 @@
-use crate::adapter::GameAdapter;
+use crate::adapter::{AdapterStatus, GameAdapter};
 use std::env;
 use std::path::Path;
 
@@ -42,6 +42,9 @@ impl GameRegistry {
     pub fn detect_by_path(&self, path: &Path) -> Option<&dyn GameAdapter> {
         let mut matched = None;
         for adapter in &self.adapters {
+            if matches!(adapter.capabilities().status, AdapterStatus::Planned { .. }) {
+                continue;
+            }
             if adapter.matches_game_path(path) {
                 if matched.is_some() {
                     return None;
@@ -88,17 +91,29 @@ impl GameRegistry {
             return Ok(adapter);
         }
 
-        if self.adapters.len() == 1 {
-            return Ok(self.adapters[0].as_ref());
+        let ready: Vec<&dyn GameAdapter> = self
+            .adapters
+            .iter()
+            .filter(|a| a.capabilities().status == AdapterStatus::Ready)
+            .map(|a| a.as_ref())
+            .collect();
+
+        if ready.len() == 1 {
+            return Ok(ready[0]);
         }
 
         if self.adapters.is_empty() {
             return Err("未注册任何游戏适配器".into());
         }
 
-        Err(format!(
-            "存在多个游戏适配器，请使用 --adapter <id> 指定（可用：{}）",
-            available()
-        ))
+        let ready_ids: Vec<_> = ready.iter().map(|a| a.descriptor().id).collect();
+        if ready_ids.is_empty() {
+            Err(format!("当前没有已就绪的游戏适配器（已注册：{}）", available()))
+        } else {
+            Err(format!(
+                "存在多个可用游戏适配器，请使用 --adapter <id> 指定（可用：{}）",
+                ready_ids.join(", ")
+            ))
+        }
     }
 }

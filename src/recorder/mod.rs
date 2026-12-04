@@ -148,16 +148,25 @@ pub fn format_manifest_json(clips: &[ClipRecord]) -> String {
     out
 }
 
-fn ensure_ffmpeg_available(ffmpeg_path: &str) -> Result<(), Box<dyn Error>> {
+fn ensure_ffmpeg_available(ffmpeg_path: &Path) -> Result<(), Box<dyn Error>> {
     let out = Command::new(ffmpeg_path)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|e| format!("未找到 ffmpeg（{ffmpeg_path}）：{e}"))?;
+        .map_err(|e| {
+            format!(
+                "未找到 ffmpeg（{}）：{e}。可将独立的 ffmpeg.exe 放到 deps/ffmpeg/ffmpeg.exe 或运行 python tools/bundle_release.py --sync-deps",
+                ffmpeg_path.display()
+            )
+        })?;
     if !out.success() {
-        return Err(format!("{ffmpeg_path} -version 执行失败，请检查 ffmpeg 安装").into());
+        return Err(format!(
+            "{} -version 执行失败，请检查 ffmpeg 是否完整",
+            ffmpeg_path.display()
+        )
+        .into());
     }
     Ok(())
 }
@@ -229,12 +238,14 @@ pub struct SegmentRecorder {
 impl SegmentRecorder {
     pub fn new(
         items: Vec<PlaybackItem>,
-        options: RecorderOptions,
+        mut options: RecorderOptions,
     ) -> Result<Self, Box<dyn Error>> {
         if items.is_empty() {
             return Err("没有需要录制的台词位置".into());
         }
-        ensure_ffmpeg_available(&options.ffmpeg_path)?;
+        let resolved_ffmpeg = crate::deps::resolve_ffmpeg(&options.ffmpeg_path);
+        ensure_ffmpeg_available(&resolved_ffmpeg.path)?;
+        options.ffmpeg_path = resolved_ffmpeg.path.to_string_lossy().into_owned();
         fs::create_dir_all(&options.output_dir)?;
 
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();

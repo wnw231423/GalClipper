@@ -4,18 +4,24 @@ use galclipper::dracuriot::play::{
     parse_runtime_event, parse_steam_autocloud_account_id, resolve_game_executable,
     seed_isolated_save_data,
 };
+use galclipper::dracuriot::{
+    DRACURIOT_OPTIONS, DracuRiotAdapter, OPT_BILINGUAL, OPT_PLAY_LANGUAGE, OPT_SUB_LANGUAGE,
+    PlaybackLanguage, SubtitleConfig, resolve_subtitle,
+};
+use galclipper::games::other::OtherGameAdapter;
 use galclipper::recorder::{
     clip_filename, compute_export_scale_filter, format_manifest_json,
-    wasapi_loopback::{WasapiLoopbackCapture, compute_silence_frames_to_pad},
-    win32_window::{ClientCrop, compute_client_crop, compute_crop_from_rects, find_window_for_pid},
+    wasapi_loopback::compute_silence_frames_to_pad,
+    win32_window::{ClientCrop, compute_crop_from_rects},
 };
 use galclipper::{
-    AppConfig, CatalogEntry, CatalogWriter, ClipRecord, DisplayTarget, GameAdapter, GameDescriptor,
-    GameRegistry, IndexSummary, Language, PlaybackEvent, PlaybackItem, PlaybackLanguage,
-    PlaybackMode, PlaybackObserver, PlaybackOptions, PlaybackOutcome, PlaybackPlan,
-    PlaybackSession, Position, RecorderOptions, RecordingHint, RuntimeTuning, SubtitleConfig,
-    TransitionConfig, TransitionKind, dracuriot::DracuRiotAdapter, parse_selection, search,
-    select_positions, workflow,
+    AdapterStatus, AppConfig, CatalogEntry, CatalogWriter, ClipRecord, DisplayTarget, FfmpegSource,
+    GameAdapter, GameDescriptor, GameOptionKind, GameOptionSpec, GameOptionValues, GameRegistry,
+    IndexSummary, Language, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver,
+    PlaybackOptions, PlaybackOutcome, PlaybackPlan, PlaybackSession, Position, RecorderOptions,
+    RecordingHint, RuntimeTuning, TransitionConfig, TransitionKind, default_registry,
+    option_is_visible, parse_selection, resolve_ffmpeg_with_roots, search, select_positions,
+    validate_option_values, workflow,
 };
 use std::error::Error;
 use std::fs;
@@ -23,7 +29,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LINES: &str = "a.ks\t*intro\t8\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好\t美羽\t早安\n\
                      b.ks\t*other\t1\t美羽\t\t「おはよう」\tMiu\tGood morning\t美羽\t早上好2\t美羽\t早安\n\
@@ -115,7 +121,10 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
         encode_transition_tsv(TransitionConfig::new(TransitionKind::Wipe, Some(500)).unwrap()),
         "wipe\t500\r\n"
     );
-    assert_eq!(encode_display_tsv(DisplayTarget::Default), "default\t0\t0\r\n");
+    assert_eq!(
+        encode_display_tsv(DisplayTarget::Default),
+        "default\t0\t0\r\n"
+    );
     assert_eq!(
         encode_display_tsv(DisplayTarget::BorderlessFullscreen),
         "fullscreen\t0\t0\r\n"
@@ -148,31 +157,42 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
         )),
         "0\t-1\r\n"
     );
+
     let playlist_items = vec![
         PlaybackItem {
             position: positions[0].clone(),
             speaker: "梓".into(),
             text: "cn".into(),
-            subtitle: None,
+            language: None,
         },
         PlaybackItem {
             position: positions[1].clone(),
             speaker: "美羽".into(),
             text: "en".into(),
-            subtitle: Some(SubtitleConfig::new(
-                Language::English,
-                true,
-                Language::Japanese,
-            )),
+            language: Some(Language::English),
         },
     ];
+    let mut bilingual_opts = GameOptionValues::new();
+    bilingual_opts.insert(OPT_PLAY_LANGUAGE.into(), "auto".into());
+    bilingual_opts.insert(OPT_BILINGUAL.into(), "true".into());
+    bilingual_opts.insert(OPT_SUB_LANGUAGE.into(), "ja".into());
     assert_eq!(
         encode_playlist_items_tsv(
             &playlist_items,
-            SubtitleConfig::new(Language::SimplifiedChinese, false, Language::Japanese)
+            Language::SimplifiedChinese,
+            &bilingual_opts
         ),
-        "x_★本編－その２（覚醒）.ks\t*dummy1\t8\t2\t-1\r\nx_美羽－その４（初体験）.ks\t*dummy1\t3\t1\t0\r\n"
+        "x_★本編－その２（覚醒）.ks\t*dummy1\t8\t2\t0\r\nx_美羽－その４（初体験）.ks\t*dummy1\t3\t1\t0\r\n"
     );
+
+    let mut fixed_cn = GameOptionValues::new();
+    fixed_cn.insert(OPT_PLAY_LANGUAGE.into(), "zh-CN".into());
+    fixed_cn.insert(OPT_BILINGUAL.into(), "false".into());
+    assert_eq!(
+        encode_playlist_items_tsv(&playlist_items, Language::English, &fixed_cn),
+        "x_★本編－その２（覚醒）.ks\t*dummy1\t8\t2\t-1\r\nx_美羽－その４（初体験）.ks\t*dummy1\t3\t2\t-1\r\n"
+    );
+
     assert_eq!(
         "auto".parse::<PlaybackLanguage>().unwrap(),
         PlaybackLanguage::Auto
@@ -207,6 +227,57 @@ fn generates_continuous_playlist_and_utf16le_encoding() {
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     assert_eq!(String::from_utf16(&words).unwrap(), tsv);
+}
+
+#[test]
+fn validates_game_registered_options_and_dracuriot_subtitle_resolution() {
+    let mut vals = GameOptionValues::new();
+    let sub_spec = DRACURIOT_OPTIONS
+        .iter()
+        .find(|s| s.key == OPT_SUB_LANGUAGE)
+        .unwrap();
+    // Hidden while bilingual != true.
+    assert!(!option_is_visible(sub_spec, &vals));
+
+    vals.insert(OPT_BILINGUAL.into(), "true".into());
+    assert!(option_is_visible(sub_spec, &vals));
+
+    vals.insert(OPT_PLAY_LANGUAGE.into(), "auto".into());
+    vals.insert(OPT_SUB_LANGUAGE.into(), "ja".into());
+    assert!(validate_option_values(DRACURIOT_OPTIONS, &vals).is_ok());
+
+    assert_eq!(
+        resolve_subtitle(&vals, Language::SimplifiedChinese),
+        SubtitleConfig::new(Language::SimplifiedChinese, true, Language::Japanese)
+    );
+    assert_eq!(
+        resolve_subtitle(&vals, Language::Japanese),
+        SubtitleConfig::new(Language::Japanese, true, Language::Japanese)
+    );
+
+    let mut unknown_key = GameOptionValues::new();
+    unknown_key.insert("unknown_opt".into(), "1".into());
+    assert!(
+        validate_option_values(DRACURIOT_OPTIONS, &unknown_key)
+            .unwrap_err()
+            .contains("未知游戏选项")
+    );
+
+    let mut bad_choice = GameOptionValues::new();
+    bad_choice.insert(OPT_PLAY_LANGUAGE.into(), "fr".into());
+    assert!(
+        validate_option_values(DRACURIOT_OPTIONS, &bad_choice)
+            .unwrap_err()
+            .contains("值无效")
+    );
+
+    let mut bad_bool = GameOptionValues::new();
+    bad_bool.insert(OPT_BILINGUAL.into(), "maybe".into());
+    assert!(
+        validate_option_values(DRACURIOT_OPTIONS, &bad_bool)
+            .unwrap_err()
+            .contains("仅支持 true 或 false")
+    );
 }
 
 #[test]
@@ -303,6 +374,15 @@ struct MockAdapter {
     last_plan: Arc<Mutex<Option<PlaybackPlan>>>,
 }
 
+static MOCK_OPTIONS: &[GameOptionSpec] = &[GameOptionSpec {
+    key: "flag",
+    label: "mock flag",
+    description: "mock option",
+    kind: GameOptionKind::Bool { default: false },
+    show_in_toolbar: false,
+    visible_when: None,
+}];
+
 impl GameAdapter for MockAdapter {
     fn descriptor(&self) -> GameDescriptor {
         GameDescriptor {
@@ -312,6 +392,10 @@ impl GameAdapter for MockAdapter {
             catalog_namespace: self.cfg.id,
             aliases: self.cfg.aliases,
         }
+    }
+
+    fn runtime_options(&self) -> &'static [GameOptionSpec] {
+        MOCK_OPTIONS
     }
 
     fn resolve_executable(&self, explicit: Option<&Path>) -> Result<PathBuf, Box<dyn Error>> {
@@ -335,7 +419,12 @@ impl GameAdapter for MockAdapter {
                 text_index: NonZeroU32::new(7).unwrap(),
             },
             canonical_speaker: "Alice",
-            translations: [("Alice", "Hello"), ("Alice", "Hello"), ("爱丽丝", "你好"), ("愛麗絲", "你好")],
+            translations: [
+                ("Alice", "Hello"),
+                ("Alice", "Hello"),
+                ("爱丽丝", "你好"),
+                ("愛麗絲", "你好"),
+            ],
         })?;
         Ok(IndexSummary {
             scripts: 1,
@@ -405,7 +494,7 @@ impl PlaybackObserver for RecordingObserver {
 }
 
 #[test]
-fn registry_resolves_by_id_alias_and_game_path() {
+fn registry_resolves_by_id_alias_game_path_and_skips_planned_on_auto_select() {
     let dir = unique_temp_dir("galc-registry-test");
     let game_a = dir.join("game-a");
     let game_b = dir.join("game-b");
@@ -427,8 +516,13 @@ fn registry_resolves_by_id_alias_and_game_path() {
         last_run_dir: Arc::default(),
         last_plan: Arc::default(),
     }));
-    // Single registered adapter is chosen by default.
+    // Adding a Planned placeholder adapter must keep auto-selection unambiguous on the single Ready adapter.
+    registry.register(Box::new(OtherGameAdapter));
     assert_eq!(registry.resolve(None, None).unwrap().descriptor().id, "alpha");
+    assert_eq!(
+        registry.resolve(Some("other"), None).unwrap().descriptor().id,
+        "other"
+    );
 
     registry.register(Box::new(MockAdapter {
         cfg: MockConfig {
@@ -441,21 +535,63 @@ fn registry_resolves_by_id_alias_and_game_path() {
         last_plan: Arc::default(),
     }));
 
-    // Multiple adapters require explicit --adapter or matching game path.
+    // Multiple Ready adapters require explicit --adapter or matching game path.
     assert!(registry.resolve(None, None).is_err());
-    assert_eq!(registry.resolve(Some("B-GAME"), None).unwrap().descriptor().id, "beta");
-    assert_eq!(registry.resolve(None, Some(&game_a)).unwrap().descriptor().id, "alpha");
-    assert_eq!(registry.resolve(None, Some(&game_b)).unwrap().descriptor().id, "beta");
+    assert_eq!(
+        registry.resolve(Some("B-GAME"), None).unwrap().descriptor().id,
+        "beta"
+    );
+    assert_eq!(
+        registry.resolve(None, Some(&game_a)).unwrap().descriptor().id,
+        "alpha"
+    );
+    assert_eq!(
+        registry.resolve(None, Some(&game_b)).unwrap().descriptor().id,
+        "beta"
+    );
     assert!(registry.resolve(Some("unknown"), None).is_err());
+
+    // Default registry includes Ready dracuriot + Planned other, and auto-resolves to dracuriot.
+    let defaults = default_registry();
+    assert_eq!(defaults.resolve(None, None).unwrap().descriptor().id, "dracuriot");
+    assert!(matches!(
+        defaults.find("other").unwrap().capabilities().status,
+        AdapterStatus::Planned { .. }
+    ));
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
+fn workflow_orchestrates_indexing_events_planned_rejection_and_workspace_lifecycle() {
     let dir = unique_temp_dir("galc-workflow-test");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("mock.pak"), b"").unwrap();
+
+    // Planned adapter is rejected cleanly before creating temp dirs or output files.
+    let planned_catalog = dir.join("planned.tsv");
+    let err = workflow::index_game(&OtherGameAdapter, &dir, &planned_catalog).unwrap_err();
+    assert!(err.to_string().contains("暂未接入"));
+    assert!(!planned_catalog.exists());
+
+    let err = workflow::play_items(
+        &OtherGameAdapter,
+        Some(&dir),
+        vec![PlaybackItem {
+            position: Position {
+                storage: "a".into(),
+                label: "".into(),
+                text_index: NonZeroU32::new(1).unwrap(),
+            },
+            speaker: "s".into(),
+            text: "t".into(),
+            language: None,
+        }],
+        PlaybackOptions::default(),
+        &mut RecordingObserver::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("暂未接入"));
 
     let last_run_dir = Arc::new(Mutex::new(None));
     let last_plan = Arc::new(Mutex::new(None));
@@ -472,7 +608,13 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
 
     let catalog_path = dir.join("dialogue.tsv");
     let summary = workflow::index_game(&adapter, &dir, &catalog_path).unwrap();
-    assert_eq!(summary, IndexSummary { scripts: 1, lines: 1 });
+    assert_eq!(
+        summary,
+        IndexSummary {
+            scripts: 1,
+            lines: 1
+        }
+    );
     let catalog = workflow::load_catalog(&catalog_path).unwrap();
     let hits = search(&catalog, "爱丽丝", "你好", Language::SimplifiedChinese).unwrap();
     assert_eq!(hits.len(), 1);
@@ -482,18 +624,15 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
         position: hits[0].position.clone(),
         speaker: hits[0].speaker.to_owned(),
         text: hits[0].text.to_owned(),
-        subtitle: Some(SubtitleConfig::new(
-            Language::SimplifiedChinese,
-            true,
-            Language::Japanese,
-        )),
+        language: Some(Language::SimplifiedChinese),
     }];
     let custom_transition = TransitionConfig::new(TransitionKind::Fade, Some(650)).unwrap();
     let rec_hint = Some(RecordingHint {
         post_line_wait_ms: 450,
     });
     let custom_display = DisplayTarget::size(1920, 1080).unwrap();
-    let custom_subtitle = SubtitleConfig::new(Language::SimplifiedChinese, true, Language::Japanese);
+    let mut custom_opts = GameOptionValues::new();
+    custom_opts.insert("flag".into(), "true".into());
     let custom_runtime = RuntimeTuning {
         startup_timeout_secs: 45,
         recorder_ready_timeout_ms: 15_000,
@@ -509,7 +648,8 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
             mode: PlaybackMode::Automated,
             transition: custom_transition,
             display: custom_display,
-            subtitle: custom_subtitle,
+            fallback_language: Language::SimplifiedChinese,
+            game_options: custom_opts.clone(),
             recording: rec_hint,
             runtime: custom_runtime,
         },
@@ -521,7 +661,8 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
     assert_eq!(recorded_plan.mode, PlaybackMode::Automated);
     assert_eq!(recorded_plan.transition, custom_transition);
     assert_eq!(recorded_plan.display, custom_display);
-    assert_eq!(recorded_plan.subtitle, custom_subtitle);
+    assert_eq!(recorded_plan.fallback_language, Language::SimplifiedChinese);
+    assert_eq!(recorded_plan.game_options, custom_opts);
     assert_eq!(recorded_plan.recording, rec_hint);
     assert_eq!(recorded_plan.runtime, custom_runtime);
     assert_eq!(
@@ -590,11 +731,26 @@ fn workflow_orchestrates_indexing_events_and_workspace_lifecycle() {
 
 #[test]
 fn parses_transition_kinds_and_validates_durations() {
-    assert_eq!("crossfade".parse::<TransitionKind>().unwrap(), TransitionKind::Crossfade);
-    assert_eq!("XFADE".parse::<TransitionKind>().unwrap(), TransitionKind::Crossfade);
-    assert_eq!("fade".parse::<TransitionKind>().unwrap(), TransitionKind::Fade);
-    assert_eq!("wipe".parse::<TransitionKind>().unwrap(), TransitionKind::Wipe);
-    assert_eq!("none".parse::<TransitionKind>().unwrap(), TransitionKind::None);
+    assert_eq!(
+        "crossfade".parse::<TransitionKind>().unwrap(),
+        TransitionKind::Crossfade
+    );
+    assert_eq!(
+        "XFADE".parse::<TransitionKind>().unwrap(),
+        TransitionKind::Crossfade
+    );
+    assert_eq!(
+        "fade".parse::<TransitionKind>().unwrap(),
+        TransitionKind::Fade
+    );
+    assert_eq!(
+        "wipe".parse::<TransitionKind>().unwrap(),
+        TransitionKind::Wipe
+    );
+    assert_eq!(
+        "none".parse::<TransitionKind>().unwrap(),
+        TransitionKind::None
+    );
     assert!("dissolve".parse::<TransitionKind>().is_err());
 
     assert_eq!(
@@ -622,7 +778,7 @@ fn parses_transition_kinds_and_validates_durations() {
 }
 
 #[test]
-fn galc_cli_documents_and_validates_auto_and_transition_flags() {
+fn galc_cli_documents_games_and_validates_options() {
     let bin = env!("CARGO_BIN_EXE_galc");
     let dir = unique_temp_dir("galc-cli-config-test");
     let cfg_path = dir.join("config.toml");
@@ -634,6 +790,8 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("galc games"));
+    assert!(help_text.contains("--game-opt"));
     assert!(help_text.contains("--auto"));
     assert!(help_text.contains("--transition"));
     assert!(help_text.contains("--transition-ms"));
@@ -647,13 +805,29 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     assert!(help_text.contains("--sub-lang"));
     assert!(help_text.contains("galc config"));
 
+    let games_out = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .arg("games")
+        .output()
+        .unwrap();
+    assert!(games_out.status.success());
+    let games_text = String::from_utf8_lossy(&games_out.stdout);
+    assert!(games_text.contains("dracuriot"));
+    assert!(games_text.contains("[就绪]"));
+    assert!(games_text.contains("play_language"));
+    assert!(games_text.contains("other"));
+    assert!(games_text.contains("[TODO]"));
+
     let bilingual_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
         .args(["search", "美羽", "早上好", "--bilingual", "--no-bilingual"])
         .output()
         .unwrap();
     assert!(!bilingual_conflict.status.success());
-    assert!(String::from_utf8_lossy(&bilingual_conflict.stderr).contains("--bilingual 不能与 --no-bilingual 同时使用"));
+    assert!(
+        String::from_utf8_lossy(&bilingual_conflict.stderr)
+            .contains("--bilingual 不能与 --no-bilingual 同时使用")
+    );
 
     let sub_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -661,7 +835,10 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!sub_conflict.status.success());
-    assert!(String::from_utf8_lossy(&sub_conflict.stderr).contains("--no-bilingual 不能与 --sub-lang 同时使用"));
+    assert!(
+        String::from_utf8_lossy(&sub_conflict.stderr)
+            .contains("--no-bilingual 不能与 --sub-lang 同时使用")
+    );
 
     let no_play_lang_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -669,7 +846,42 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!no_play_lang_conflict.status.success());
-    assert!(String::from_utf8_lossy(&no_play_lang_conflict.stderr).contains("--no-play 不能与播放语言或双语字幕参数同时使用"));
+    assert!(
+        String::from_utf8_lossy(&no_play_lang_conflict.stderr)
+            .contains("--no-play 不能与播放或游戏运行时选项参数同时使用")
+    );
+
+    let no_play_game_opt_conflict = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args([
+            "search",
+            "美羽",
+            "早上好",
+            "--no-play",
+            "--game-opt",
+            "bilingual=true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_play_game_opt_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_play_game_opt_conflict.stderr)
+            .contains("--no-play 不能与播放或游戏运行时选项参数同时使用")
+    );
+
+    let bad_game_opt = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .args([
+            "search",
+            "美羽",
+            "早上好",
+            "--game-opt",
+            "missing_eq",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_game_opt.status.success());
+    assert!(String::from_utf8_lossy(&bad_game_opt.stderr).contains("格式无效"));
 
     let regex_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -677,11 +889,41 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!regex_conflict.status.success());
-    assert!(String::from_utf8_lossy(&regex_conflict.stderr).contains("--regex 不能与 --no-regex 同时使用"));
+    assert!(
+        String::from_utf8_lossy(&regex_conflict.stderr).contains("--regex 不能与 --no-regex 同时使用")
+    );
 
     let catalog_path = dir.join("dialogue.tsv");
     fs::create_dir_all(&dir).unwrap();
     fs::write(&catalog_path, LINES).unwrap();
+
+    // Planned adapter returns an explicit TODO error even if catalog exists.
+    let planned_err = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args(["search", "-a", "other", "早上好", "--no-play"])
+        .output()
+        .unwrap();
+    assert!(!planned_err.status.success());
+    assert!(String::from_utf8_lossy(&planned_err.stderr).contains("尚未接入"));
+
+    // Unknown --game-opt key fails validation against adapter's registered options.
+    let unknown_opt = Command::new(bin)
+        .env("GALC_CONFIG", &cfg_path)
+        .env("GALC_CATALOG", &catalog_path)
+        .args([
+            "search",
+            "美羽",
+            "早上好",
+            "--game-opt",
+            "nonexistent=1",
+            "-s",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unknown_opt.status.success());
+    assert!(String::from_utf8_lossy(&unknown_opt.stderr).contains("未知游戏选项"));
 
     let regex_cn = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -730,7 +972,10 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(empty_speaker.status.success());
-    assert_eq!(String::from_utf8_lossy(&empty_speaker.stdout).lines().count(), 4);
+    assert_eq!(
+        String::from_utf8_lossy(&empty_speaker.stdout).lines().count(),
+        4
+    );
 
     let auto_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -738,15 +983,27 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!auto_conflict.status.success());
-    assert!(String::from_utf8_lossy(&auto_conflict.stderr).contains("--no-play 不能与 --auto 同时使用"));
+    assert!(
+        String::from_utf8_lossy(&auto_conflict.stderr).contains("--no-play 不能与 --auto 同时使用")
+    );
 
     let trans_conflict = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
-        .args(["search", "美羽", "早上好", "--no-play", "--transition", "fade"])
+        .args([
+            "search",
+            "美羽",
+            "早上好",
+            "--no-play",
+            "--transition",
+            "fade",
+        ])
         .output()
         .unwrap();
     assert!(!trans_conflict.status.success());
-    assert!(String::from_utf8_lossy(&trans_conflict.stderr).contains("--no-play 不能与转场参数同时使用"));
+    assert!(
+        String::from_utf8_lossy(&trans_conflict.stderr)
+            .contains("--no-play 不能与转场参数同时使用")
+    );
 
     let bad_kind = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -774,7 +1031,9 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!rec_conflict.status.success());
-    assert!(String::from_utf8_lossy(&rec_conflict.stderr).contains("--no-play 不能与录制参数同时使用"));
+    assert!(
+        String::from_utf8_lossy(&rec_conflict.stderr).contains("--no-play 不能与录制参数同时使用")
+    );
 
     let fps_without_rec = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -782,7 +1041,9 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!fps_without_rec.status.success());
-    assert!(String::from_utf8_lossy(&fps_without_rec.stderr).contains("仅在指定 --record 时有效"));
+    assert!(
+        String::from_utf8_lossy(&fps_without_rec.stderr).contains("仅在指定 --record 时有效")
+    );
 
     let bad_fps = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -798,7 +1059,9 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!size_conflict.status.success());
-    assert!(String::from_utf8_lossy(&size_conflict.stderr).contains("--fullscreen 不能与 --size 同时使用"));
+    assert!(
+        String::from_utf8_lossy(&size_conflict.stderr).contains("--fullscreen 不能与 --size 同时使用")
+    );
 
     let size_no_play = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -806,7 +1069,10 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(!size_no_play.status.success());
-    assert!(String::from_utf8_lossy(&size_no_play.stderr).contains("--no-play 不能与窗口尺寸参数同时使用"));
+    assert!(
+        String::from_utf8_lossy(&size_no_play.stderr)
+            .contains("--no-play 不能与窗口尺寸参数同时使用")
+    );
 
     let bad_size = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -823,7 +1089,10 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
         .output()
         .unwrap();
     assert!(path_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&path_out.stdout).trim(), cfg_path.display().to_string());
+    assert_eq!(
+        String::from_utf8_lossy(&path_out.stdout).trim(),
+        cfg_path.display().to_string()
+    );
 
     let init_out = Command::new(bin)
         .env("GALC_CONFIG", &cfg_path)
@@ -850,6 +1119,7 @@ fn galc_cli_documents_and_validates_auto_and_transition_flags() {
     let show_text = String::from_utf8_lossy(&show_out.stdout);
     assert!(show_text.contains("已存在"));
     assert!(show_text.contains("[recording]"));
+    assert!(show_text.contains("实际使用的 ffmpeg"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -864,7 +1134,7 @@ fn parses_dracuriot_runtime_event_lines() {
         },
         speaker: "美羽".into(),
         text: "「早上好」".into(),
-        subtitle: None,
+        language: None,
     }];
 
     assert_eq!(
@@ -1005,8 +1275,11 @@ fn recorder_helpers_format_names_manifest_crop_and_audio_padding() {
 }
 
 #[test]
-fn parses_display_targets_and_round_trips_app_config_toml() {
-    assert_eq!("default".parse::<DisplayTarget>().unwrap(), DisplayTarget::Default);
+fn parses_display_targets_round_trips_games_config_and_migrates_legacy_playback() {
+    assert_eq!(
+        "default".parse::<DisplayTarget>().unwrap(),
+        DisplayTarget::Default
+    );
     assert_eq!(
         "FULLSCREEN".parse::<DisplayTarget>().unwrap(),
         DisplayTarget::BorderlessFullscreen
@@ -1030,15 +1303,18 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     assert!("not-a-size".parse::<DisplayTarget>().is_err());
 
     let mut cfg = AppConfig::default();
+    assert_eq!(cfg.recording.ffmpeg_path, "auto");
     cfg.general.language = Language::SimplifiedChinese;
     cfg.general.regex = true;
     cfg.general.adapter = "dracuriot".into();
     cfg.general.game_path = r#"D:\SteamLibrary\steamapps\common\Dracu-Riot\dracuriot64.exe"#.into();
     cfg.playback.auto = true;
     cfg.playback.display = DisplayTarget::BorderlessFullscreen;
-    cfg.playback.language = PlaybackLanguage::Fixed(Language::SimplifiedChinese);
-    cfg.playback.bilingual = true;
-    cfg.playback.sub_language = Language::English;
+    let mut dr_opts = GameOptionValues::new();
+    dr_opts.insert(OPT_PLAY_LANGUAGE.into(), "zh-CN".into());
+    dr_opts.insert(OPT_BILINGUAL.into(), "true".into());
+    dr_opts.insert(OPT_SUB_LANGUAGE.into(), "en".into());
+    cfg.set_game_options("dracuriot", dr_opts);
     cfg.recording.display = DisplayTarget::size(1920, 1080).unwrap();
     cfg.recording.fps = 60;
     cfg.recording.capture_cursor = true;
@@ -1047,10 +1323,11 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     cfg.runtime.ffmpeg_stats_period_ms = 50;
 
     let toml_text = cfg.to_toml_string();
+    assert!(toml_text.contains("[games.dracuriot]"));
     let parsed = AppConfig::parse_toml(&toml_text).unwrap();
     assert_eq!(parsed, cfg);
 
-    // Partial/legacy TOML without playback language/bilingual keys fills safe defaults.
+    // Partial TOML fills defaults; game_options_for returns adapter defaults.
     let partial = r#"
         # partial override
         [general]
@@ -1069,11 +1346,12 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     "#;
     let partial_cfg = AppConfig::parse_toml(partial).unwrap();
     assert_eq!(partial_cfg.general.language, Language::SimplifiedChinese);
-    assert_eq!(partial_cfg.playback.language, PlaybackLanguage::Auto);
-    assert!(!partial_cfg.playback.bilingual);
-    assert_eq!(partial_cfg.playback.sub_language, Language::Japanese);
+    let partial_dr = partial_cfg.game_options_for(&DracuRiotAdapter);
+    assert_eq!(partial_dr.get(OPT_PLAY_LANGUAGE).unwrap(), "auto");
+    assert_eq!(partial_dr.get(OPT_BILINGUAL).unwrap(), "false");
+    assert_eq!(partial_dr.get(OPT_SUB_LANGUAGE).unwrap(), "ja");
     assert_eq!(
-        partial_cfg.resolve_subtitle(Language::SimplifiedChinese),
+        resolve_subtitle(&partial_dr, Language::SimplifiedChinese),
         SubtitleConfig::new(Language::SimplifiedChinese, false, Language::Japanese)
     );
     assert_eq!(
@@ -1091,6 +1369,27 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     assert_eq!(partial_cfg.recording.fps, AppConfig::default().recording.fps);
     assert_eq!(partial_cfg.runtime.recorder_ready_timeout_ms, 25_000);
 
+    // Legacy [playback] language/bilingual/sub_language keys auto-migrate into [games.dracuriot],
+    // while explicit [games.dracuriot] keys take precedence when both exist.
+    let legacy = r#"
+        [playback]
+        language = "zh-CN"
+        bilingual = true
+        sub_language = "en"
+
+        [games.dracuriot]
+        sub_language = "ja"
+    "#;
+    let migrated = AppConfig::parse_toml(legacy).unwrap();
+    let migrated_dr = migrated.game_options_for(&DracuRiotAdapter);
+    assert_eq!(migrated_dr.get(OPT_PLAY_LANGUAGE).unwrap(), "zh-CN");
+    assert_eq!(migrated_dr.get(OPT_BILINGUAL).unwrap(), "true");
+    assert_eq!(migrated_dr.get(OPT_SUB_LANGUAGE).unwrap(), "ja");
+    assert_eq!(
+        resolve_subtitle(&migrated_dr, Language::Japanese),
+        SubtitleConfig::new(Language::SimplifiedChinese, true, Language::Japanese)
+    );
+
     // Reject unknown section/key and out-of-range values.
     assert!(AppConfig::parse_toml("[unknown]\na = 1").unwrap_err().contains("未知配置段"));
     assert!(AppConfig::parse_toml("[recording]\nfoo = 1").unwrap_err().contains("未知配置项"));
@@ -1104,8 +1403,87 @@ fn parses_display_targets_and_round_trips_app_config_toml() {
     assert_eq!(AppConfig::load_or_default(&path).unwrap(), cfg);
     let rec_opts = RecorderOptions::from_config(dir.join("out"), &cfg);
     assert_eq!(rec_opts.fps, 60);
-    assert_eq!(rec_opts.display, DisplayTarget::Size { width: 1920, height: 1080 });
+    assert_eq!(
+        rec_opts.display,
+        DisplayTarget::Size {
+            width: 1920,
+            height: 1080
+        }
+    );
     assert_eq!(rec_opts.ffmpeg_stats_period_ms, 50);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolves_bundled_ffmpeg_by_precedence() {
+    let dir = unique_temp_dir("galc-ffmpeg-deps-test");
+    let exe_dir = dir.join("bin");
+    let cwd = dir.join("repo");
+    let local_appdata = dir.join("localappdata");
+
+    let exe_ffmpeg = exe_dir.join("deps").join("ffmpeg").join("ffmpeg.exe");
+    let cwd_ffmpeg = cwd.join("deps").join("ffmpeg").join("ffmpeg.exe");
+    let app_ffmpeg = local_appdata
+        .join("GalClipper")
+        .join("deps")
+        .join("ffmpeg")
+        .join("ffmpeg.exe");
+    fs::create_dir_all(exe_ffmpeg.parent().unwrap()).unwrap();
+    fs::create_dir_all(cwd_ffmpeg.parent().unwrap()).unwrap();
+    fs::create_dir_all(app_ffmpeg.parent().unwrap()).unwrap();
+    fs::write(&exe_ffmpeg, b"exe").unwrap();
+    fs::write(&cwd_ffmpeg, b"cwd").unwrap();
+    fs::write(&app_ffmpeg, b"app").unwrap();
+
+    // 1. Explicit config wins over everything.
+    let res = resolve_ffmpeg_with_roots(
+        r"D:\custom\ffmpeg.exe",
+        Some(Path::new(r"E:\env\ffmpeg.exe")),
+        Some(&exe_dir),
+        Some(&cwd),
+        Some(&local_appdata),
+    );
+    assert_eq!(res.source, FfmpegSource::Explicit);
+    assert_eq!(res.path, PathBuf::from(r"D:\custom\ffmpeg.exe"));
+
+    // 2. Env GALC_FFMPEG beats bundled dirs when configured is "auto".
+    let res = resolve_ffmpeg_with_roots(
+        "auto",
+        Some(Path::new(r"E:\env\ffmpeg.exe")),
+        Some(&exe_dir),
+        Some(&cwd),
+        Some(&local_appdata),
+    );
+    assert_eq!(res.source, FfmpegSource::EnvVar);
+    assert_eq!(res.path, PathBuf::from(r"E:\env\ffmpeg.exe"));
+
+    // 3. Exe-dir bundled deps beats workspace & appdata.
+    let res =
+        resolve_ffmpeg_with_roots("auto", None, Some(&exe_dir), Some(&cwd), Some(&local_appdata));
+    assert_eq!(res.source, FfmpegSource::BundledExeDir);
+    assert_eq!(res.path, exe_ffmpeg);
+
+    // 4. Workspace bundled deps beats appdata & PATH.
+    fs::remove_file(&exe_ffmpeg).unwrap();
+    let res =
+        resolve_ffmpeg_with_roots("ffmpeg", None, Some(&exe_dir), Some(&cwd), Some(&local_appdata));
+    assert_eq!(res.source, FfmpegSource::BundledWorkspace);
+    assert_eq!(res.path, cwd_ffmpeg);
+
+    // 5. AppLocalDeps beats SystemPath.
+    fs::remove_file(&cwd_ffmpeg).unwrap();
+    let res =
+        resolve_ffmpeg_with_roots("auto", None, Some(&exe_dir), Some(&cwd), Some(&local_appdata));
+    assert_eq!(res.source, FfmpegSource::AppLocalDeps);
+    assert_eq!(res.path, app_ffmpeg);
+
+    // 6. Falls back to SystemPath "ffmpeg" when no bundled binaries exist.
+    fs::remove_file(&app_ffmpeg).unwrap();
+    let res =
+        resolve_ffmpeg_with_roots("auto", None, Some(&exe_dir), Some(&cwd), Some(&local_appdata));
+    assert_eq!(res.source, FfmpegSource::SystemPath);
+    assert_eq!(res.path, PathBuf::from("ffmpeg"));
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1119,7 +1497,10 @@ fn parses_steam_autocloud_account_id() {
     assert_eq!(parse_steam_autocloud_account_id("\"other\" \"123\""), None);
     assert_eq!(parse_steam_autocloud_account_id("\"accountid\" \"\""), None);
     assert_eq!(parse_steam_autocloud_account_id("\"accountid\" 123"), None);
-    assert_eq!(parse_steam_autocloud_account_id("\"accountid\" \"12\"3\""), None);
+    assert_eq!(
+        parse_steam_autocloud_account_id("\"accountid\" \"12\"3\""),
+        None
+    );
 }
 
 #[test]
@@ -1143,115 +1524,12 @@ fn seeds_isolated_save_data_with_steam_priority_and_appdata_fallback() {
 
     assert_eq!(fs::read(data_dir.join("datasc.ksd")).unwrap(), b"steam-sc");
     assert_eq!(fs::read(data_dir.join("datasu.ksd")).unwrap(), b"appdata-su");
-    assert_eq!(fs::read(data_dir.join("dracuriot64.cfu")).unwrap(), b"cfu-64");
+    assert_eq!(
+        fs::read(data_dir.join("dracuriot64.cfu")).unwrap(),
+        b"cfu-64"
+    );
     assert!(!data_dir.join("unrelated.txt").exists());
     assert!(!data_dir.join("other.png").exists());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-#[ignore = "requires local DRACU-RIOT! installation and Windows 10 20348+ / Windows 11"]
-fn live_wasapi_loopback_captures_dracuriot_audio() {
-    struct AudioCheckObserver {
-        pcm_path: PathBuf,
-        capture: Option<WasapiLoopbackCapture>,
-        hwnd: Option<u64>,
-        line_ready_seen: bool,
-    }
-
-    impl PlaybackObserver for AudioCheckObserver {
-        fn on_event(&mut self, event: &PlaybackEvent) -> Result<(), Box<dyn Error>> {
-            match event {
-                PlaybackEvent::WindowReady { pid, .. } => {
-                    let pid = (*pid).ok_or("missing pid")?;
-                    let hwnd = find_window_for_pid(pid, Duration::from_secs(10))?;
-                    let crop = compute_client_crop(hwnd)?;
-                    println!(
-                        "live window ready: hwnd={hwnd} client={}x{}",
-                        crop.width, crop.height
-                    );
-                    assert_eq!(
-                        (crop.width, crop.height),
-                        (1920, 1080),
-                        "expected borderless 1920x1080 client area"
-                    );
-                    let cap = WasapiLoopbackCapture::start(pid, &self.pcm_path)?;
-                    cap.begin_recording(Instant::now());
-                    self.hwnd = Some(hwnd);
-                    self.capture = Some(cap);
-                }
-                PlaybackEvent::LineReady { index: 0, .. } => {
-                    self.line_ready_seen = true;
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    let dir = unique_temp_dir("galc-live-audio-test");
-    fs::create_dir_all(&dir).unwrap();
-    let pcm_path = dir.join("audio.pcm");
-    let items = vec![PlaybackItem {
-        position: Position {
-            storage: "x_★本編－その２（覚醒）.ks".into(),
-            label: "*dummy1".into(),
-            text_index: NonZeroU32::new(8).unwrap(),
-        },
-        speaker: "美羽".into(),
-        text: "「早上好，佑斗」".into(),
-        subtitle: Some(SubtitleConfig::new(
-            Language::SimplifiedChinese,
-            false,
-            Language::Japanese,
-        )),
-    }];
-
-    let mut observer = AudioCheckObserver {
-        pcm_path: pcm_path.clone(),
-        capture: None,
-        hwnd: None,
-        line_ready_seen: false,
-    };
-
-    let outcome = workflow::play_items(
-        &DracuRiotAdapter,
-        None,
-        items,
-        PlaybackOptions {
-            mode: PlaybackMode::Automated,
-            transition: TransitionConfig::new(TransitionKind::None, Some(0)).unwrap(),
-            display: DisplayTarget::Size {
-                width: 1920,
-                height: 1080,
-            },
-            subtitle: SubtitleConfig::new(
-                Language::SimplifiedChinese,
-                false,
-                Language::Japanese,
-            ),
-            recording: Some(RecordingHint::default()),
-            runtime: RuntimeTuning::default(),
-        },
-        &mut observer,
-    )
-    .unwrap();
-    assert_eq!(outcome, PlaybackOutcome::Completed);
-    assert!(observer.hwnd.is_some());
-    assert!(observer.line_ready_seen);
-
-    let frames = observer.capture.take().unwrap().stop().unwrap();
-    assert!(frames > 48_000, "expected >1s of audio frames, got {frames}");
-
-    let raw = fs::read(&pcm_path).unwrap();
-    let peak = raw
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]).saturating_abs())
-        .max()
-        .unwrap_or(0);
-    println!("live audio check: hwnd={:?} frames={frames} peak_i16={peak}", observer.hwnd);
-    assert!(peak > 500, "captured audio appears silent (peak={peak})");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,6 +1,7 @@
+use super::options::{self, SubtitleConfig};
 use crate::adapter::{
-    DisplayTarget, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver, PlaybackOutcome,
-    PlaybackPlan, PlaybackSession, RuntimeTuning, SubtitleConfig, TransitionConfig,
+    DisplayTarget, GameOptionValues, PlaybackEvent, PlaybackItem, PlaybackMode, PlaybackObserver,
+    PlaybackOutcome, PlaybackPlan, PlaybackSession, RuntimeTuning, TransitionConfig,
 };
 use crate::catalog::{Language, Position};
 use std::env;
@@ -12,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const PLAY_RUNTIME_TJS: &str = include_str!("play-runtime.tjs");
+const PLAY_RUNTIME_TJS: &str = include_str!("runtime/play.tjs");
 
 fn find_exe_in_game_dir(dir: &Path) -> Option<PathBuf> {
     if !dir.join("data.xp3").is_file() {
@@ -179,11 +180,12 @@ pub fn encode_subtitle_tsv(subtitle: SubtitleConfig) -> String {
 /// Encodes playlist items with per-item resolved subtitle indices (`main\tsub`) for TJS.
 pub fn encode_playlist_items_tsv(
     items: &[PlaybackItem],
-    default_subtitle: SubtitleConfig,
+    fallback_language: Language,
+    game_options: &GameOptionValues,
 ) -> String {
     let mut out = String::new();
     for item in items {
-        let sub = item.subtitle.unwrap_or(default_subtitle);
+        let sub = options::resolve_subtitle(game_options, item.language.unwrap_or(fallback_language));
         let main_idx = dracuriot_lang_index(sub.primary);
         let sub_idx = sub
             .secondary
@@ -471,13 +473,18 @@ impl KirikiriSession {
             data_dir.join("playlist.ks"),
             encode_utf16le_bom(&generate_playlist_ks(&positions)),
         )?;
+        let default_subtitle = options::resolve_subtitle(&plan.game_options, plan.fallback_language);
         fs::write(
             data_dir.join("playlist.tsv"),
-            encode_utf16le_bom(&encode_playlist_items_tsv(&plan.items, plan.subtitle)),
+            encode_utf16le_bom(&encode_playlist_items_tsv(
+                &plan.items,
+                plan.fallback_language,
+                &plan.game_options,
+            )),
         )?;
         fs::write(
             data_dir.join("subtitle.tsv"),
-            encode_utf16le_bom(&encode_subtitle_tsv(plan.subtitle)),
+            encode_utf16le_bom(&encode_subtitle_tsv(default_subtitle)),
         )?;
         fs::write(
             data_dir.join("transition.tsv"),

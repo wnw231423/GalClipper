@@ -14,25 +14,17 @@ name = "galc"
 path = "src/bin/galc.rs"
 
 [[bin]]
-name = "probe-entry"
-path = "src/bin/probe-entry.rs"
-
-[[bin]]
 name = "galc-gui"
 path = "src/bin/galc-gui.rs"
 required-features = ["gui"]
 
 [[test]]
-name = "search"
-path = "agent/search_tests.rs"
+name = "live_dracuriot"
+path = "agent/tests/live_dracuriot.rs"
 
-[[test]]
-name = "playback"
-path = "agent/playback_tests.rs"
-
-[[test]]
-name = "gui"
-path = "agent/gui_tests.rs"
+[[example]]
+name = "probe-entry"
+path = "agent/tests/probe_entry/main.rs"
 
 [dependencies]
 emote-psb = "0.8"

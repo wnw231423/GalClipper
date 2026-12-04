@@ -1,10 +1,13 @@
+use galclipper::dracuriot::{
+    OPT_BILINGUAL, OPT_PLAY_LANGUAGE, OPT_SUB_LANGUAGE, PlaybackLanguage,
+};
 use galclipper::recorder::{MAX_FPS, MIN_FPS};
 use galclipper::workflow;
 use galclipper::{
-    AppConfig, DisplayTarget, Language, NoopObserver, PlaybackLanguage, PlaybackMode,
-    PlaybackOptions, PlaybackOutcome, RecorderOptions, RecordingHint, RuntimeTuning, SearchMode,
-    SegmentRecorder, SubtitleConfig, TransitionConfig, TransitionKind, default_registry,
-    parse_selection, search_with_mode, select_items,
+    AdapterStatus, AppConfig, DisplayTarget, GameOptionValues, Language, NoopObserver,
+    PlaybackMode, PlaybackOptions, PlaybackOutcome, RecorderOptions, RecordingHint,
+    RuntimeTuning, SearchMode, SegmentRecorder, TransitionConfig, TransitionKind,
+    default_registry, parse_selection, resolve_ffmpeg, search_with_mode, select_items,
 };
 use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -15,16 +18,17 @@ const HELP: &str = "\
 galc games
 galc config [show|path|init [--force]] [--config <路径>]
 galc index <脚本目录> [-a|--adapter <适配器ID>]
-galc search [<角色名>] <关键词或正则> [-l ja|en|zh-CN|zh-TW] [--play-lang auto|ja|en|zh-CN|zh-TW] [--bilingual|--no-bilingual] [--sub-lang ja|en|zh-CN|zh-TW] [-E|--regex|--no-regex] [-s|--select <编号>] [--auto] [--size <尺寸>|--fullscreen] [-r|--record <输出目录> [--fps <15-60>] [--post-wait <毫秒>]] [-t|--transition crossfade|fade|wipe|none] [--transition-ms <毫秒>] [--no-play] [--config <路径>] [-g|--game <游戏路径>] [-a|--adapter <适配器ID>]
+galc search [<角色名>] <关键词或正则> [-l <语言>] [--game-opt <key=value>] [--play-lang auto|ja|en|zh-CN|zh-TW] [--bilingual|--no-bilingual] [--sub-lang ja|en|zh-CN|zh-TW] [-E|--regex|--no-regex] [-s|--select <编号>] [--auto] [--size <尺寸>|--fullscreen] [-r|--record <输出目录> [--fps <15-60>] [--post-wait <毫秒>]] [-t|--transition crossfade|fade|wipe|none] [--transition-ms <毫秒>] [--no-play] [--config <路径>] [-g|--game <游戏路径>] [-a|--adapter <适配器ID>]
 默认搜索日语原文。角色名可用原名或所选语言的显示名（支持多人同时说话，如搜“梓”也能命中“美羽・梓”）；省略角色名或传入 \"*\"/\"\" 可搜索全部角色。含空格的关键词请加引号。
-默认播放语言为 auto（未指定 --play-lang 且配置未固定语言时，以 -l 搜索语言作为游戏主字幕语言）；传入 --play-lang 可指定播放语言。
-传入 --bilingual 可启用双语字幕，传入 --sub-lang <语言> 可指定第二字幕语言（传入 --no-bilingual 可关闭配置中的双语字幕）。
+支持的游戏语言与专属运行时选项由各游戏适配器自主注册（可通过 galc games 查看），通用核心不写死特定游戏特性：
+  - 可传入 --game-opt <key=value>（可重复）设置目标游戏注册的任意专属选项（如 --game-opt play_language=zh-CN --game-opt bilingual=true）；
+  - 常用快捷参数：--play-lang <语言>、--bilingual / --no-bilingual、--sub-lang <语言>（需目标游戏支持对应选项）。
 传入 -E|--regex 可将关键词按正则表达式在当前所选语言内匹配（不会跨语言匹配，例如 -l ja 只搜日语原文）；加 --no-regex 可覆盖配置中的 regex=true。
 在交互终端下会列出编号并提示多选（如 1,3,5、1-3、all），选中后启动游戏依次播出。
 传入 --auto 可启动即自动连续播放（游戏内也可点击 AUTO 按钮切换）；默认使用 crossfade 400ms 平滑转场。
 传入 --size <尺寸>（如 1080p、720p、1920x1080、fullscreen）或 --fullscreen 可指定窗口/无边框全屏尺寸（1080p 屏幕下 1080p 自动无边框全屏）。
-传入 -r|--record <输出目录> 会自动连续播放每句台词，并在指定目录按顺序单独导出 001.mp4、002.mp4... 与 manifest.json。
-可用 galc config init 生成默认配置文件，后续 GUI 与 CLI 共用配置项。";
+传入 -r|--record <输出目录> 会自动连续播放每句台词，并在指定目录按顺序单独导出 001.mp4、002.mp4... 与 manifest.json（默认优先使用软件内置 deps/ffmpeg/ffmpeg.exe）。
+可用 galc config init 生成默认配置文件，GUI 与 CLI 共用配置项。";
 
 enum ConfigAction {
     Show,
@@ -45,8 +49,8 @@ struct IndexOptions {
 struct SearchOptions {
     speaker: String,
     keyword: String,
-    language: Language,
-    subtitle: SubtitleConfig,
+    cli_language: Option<Language>,
+    game_option_overrides: GameOptionValues,
     search_mode: SearchMode,
     select: Option<String>,
     auto: bool,
@@ -58,7 +62,7 @@ struct SearchOptions {
     no_play: bool,
     game: Option<PathBuf>,
     adapter: Option<String>,
-    recorder_template: AppConfig,
+    config: AppConfig,
     runtime: RuntimeTuning,
 }
 
@@ -194,12 +198,24 @@ fn parse_config_args(args: &[String]) -> Result<ConfigCommandOptions, Box<dyn st
     })
 }
 
+fn parse_game_opt_kv(raw: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(format!("--game-opt 参数格式无效：{raw}（应为 key=value）"));
+    };
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(format!("--game-opt 键名不能为空：{raw}"));
+    }
+    Ok((key.to_owned(), v.trim().to_owned()))
+}
+
 fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::error::Error>> {
     let mut cli_language = None;
     let mut cli_play_lang: Option<PlaybackLanguage> = None;
     let mut cli_bilingual = false;
     let mut cli_no_bilingual = false;
     let mut cli_sub_lang: Option<Language> = None;
+    let mut cli_game_opts = GameOptionValues::new();
     let mut cli_regex = false;
     let mut cli_no_regex = false;
     let mut select = None;
@@ -226,6 +242,9 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
             cli_play_lang = Some(val.parse()?);
         } else if let Some(val) = arg.strip_prefix("--sub-lang=") {
             cli_sub_lang = Some(val.parse()?);
+        } else if let Some(val) = arg.strip_prefix("--game-opt=") {
+            let (k, v) = parse_game_opt_kv(val)?;
+            cli_game_opts.insert(k, v);
         } else if let Some(val) = arg.strip_prefix("--select=") {
             select = Some(val.to_owned());
         } else if let Some(val) = arg.strip_prefix("--size=") {
@@ -261,6 +280,10 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
                 "--no-bilingual" => cli_no_bilingual = true,
                 "--sub-lang" => {
                     cli_sub_lang = Some(take_flag_value(args, &mut i, arg)?.parse()?);
+                }
+                "--game-opt" => {
+                    let (k, v) = parse_game_opt_kv(take_flag_value(args, &mut i, arg)?)?;
+                    cli_game_opts.insert(k, v);
                 }
                 "-E" | "--regex" => cli_regex = true,
                 "--no-regex" => cli_no_regex = true,
@@ -325,9 +348,13 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         return Err("--no-play 不能与 --auto 同时使用".into());
     }
     if no_play
-        && (cli_play_lang.is_some() || cli_bilingual || cli_no_bilingual || cli_sub_lang.is_some())
+        && (cli_play_lang.is_some()
+            || cli_bilingual
+            || cli_no_bilingual
+            || cli_sub_lang.is_some()
+            || !cli_game_opts.is_empty())
     {
-        return Err("--no-play 不能与播放语言或双语字幕参数同时使用".into());
+        return Err("--no-play 不能与播放或游戏运行时选项参数同时使用".into());
     }
     if no_play && (cli_size.is_some() || cli_fullscreen) {
         return Err("--no-play 不能与窗口尺寸参数同时使用".into());
@@ -404,26 +431,26 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         SearchMode::Literal
     };
 
-    let language = cli_language.unwrap_or(config.general.language);
-    let play_lang = cli_play_lang.unwrap_or(config.playback.language);
-    let primary = play_lang.resolve(language);
-    let bilingual = if cli_bilingual {
-        true
+    let mut game_option_overrides = cli_game_opts;
+    if let Some(play_lang) = cli_play_lang {
+        game_option_overrides.insert(OPT_PLAY_LANGUAGE.to_owned(), play_lang.as_str().to_owned());
+    }
+    if cli_bilingual {
+        game_option_overrides.insert(OPT_BILINGUAL.to_owned(), "true".to_owned());
     } else if cli_no_bilingual {
-        false
+        game_option_overrides.insert(OPT_BILINGUAL.to_owned(), "false".to_owned());
     } else if cli_sub_lang.is_some() {
-        true
-    } else {
-        config.playback.bilingual
-    };
-    let sub_language = cli_sub_lang.unwrap_or(config.playback.sub_language);
-    let subtitle = SubtitleConfig::new(primary, bilingual, sub_language);
+        game_option_overrides.insert(OPT_BILINGUAL.to_owned(), "true".to_owned());
+    }
+    if let Some(sub_lang) = cli_sub_lang {
+        game_option_overrides.insert(OPT_SUB_LANGUAGE.to_owned(), sub_lang.as_str().to_owned());
+    }
 
     Ok(SearchOptions {
         speaker: (*speaker).to_owned(),
         keyword: (*keyword).to_owned(),
-        language,
-        subtitle,
+        cli_language,
+        game_option_overrides,
         search_mode,
         select,
         auto: cli_auto || config.playback.auto,
@@ -435,7 +462,7 @@ fn parse_search_args(args: &[String]) -> Result<SearchOptions, Box<dyn std::erro
         no_play,
         game,
         adapter,
-        recorder_template: config,
+        config,
         runtime,
     })
 }
@@ -488,7 +515,13 @@ fn run_config(opts: ConfigCommandOptions) -> Result<(), Box<dyn std::error::Erro
             } else {
                 "未创建，当前使用默认值；可运行 galc config init 生成"
             };
+            let resolved_ff = resolve_ffmpeg(&config.recording.ffmpeg_path);
             println!("# 配置文件：{}（{status}）", path.display());
+            println!(
+                "# 实际使用的 ffmpeg：{}（{}）",
+                resolved_ff.path.display(),
+                resolved_ff.source.label()
+            );
             print!("{}", config.to_toml_string());
         }
     }
@@ -500,6 +533,18 @@ fn run_games() -> Result<(), Box<dyn std::error::Error>> {
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for adapter in registry.list() {
         let d = adapter.descriptor();
+        let caps = adapter.capabilities();
+        let status = match caps.status {
+            AdapterStatus::Ready => "就绪".to_owned(),
+            AdapterStatus::Planned { .. } => "TODO".to_owned(),
+        };
+        let langs: Vec<_> = caps.supported_languages.iter().map(Language::as_str).collect();
+        let opts: Vec<_> = adapter.runtime_options().iter().map(|o| o.key).collect();
+        let opts_hint = if opts.is_empty() {
+            "无专属选项".to_owned()
+        } else {
+            format!("选项: {}", opts.join(", "))
+        };
         let aliases = if d.aliases.is_empty() {
             String::new()
         } else {
@@ -507,8 +552,14 @@ fn run_games() -> Result<(), Box<dyn std::error::Error>> {
         };
         writeln!(
             stdout,
-            "{}\t{}\t({}){}",
-            d.id, d.display_name, d.engine, aliases
+            "{}\t{}\t({})\t[{}]\t语言: {}\t{}{}",
+            d.id,
+            d.display_name,
+            d.engine,
+            status,
+            langs.join(","),
+            opts_hint,
+            aliases
         )?;
     }
     stdout.flush()?;
@@ -518,6 +569,9 @@ fn run_games() -> Result<(), Box<dyn std::error::Error>> {
 fn run_index(opts: IndexOptions) -> Result<(), Box<dyn std::error::Error>> {
     let registry = default_registry();
     let adapter = registry.resolve(opts.adapter.as_deref(), None)?;
+    if let AdapterStatus::Planned { note } = adapter.capabilities().status {
+        return Err(format!("[{}] 暂未接入：{note}", adapter.descriptor().display_name).into());
+    }
     let output = workflow::catalog_path_for(adapter)?;
     let summary = workflow::index_game(adapter, &opts.source_dir, &output)?;
     eprintln!(
@@ -535,13 +589,47 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
     }
     let registry = default_registry();
     let adapter = registry.resolve(opts.adapter.as_deref(), opts.game.as_deref())?;
+    let caps = adapter.capabilities();
+    if let AdapterStatus::Planned { note } = caps.status {
+        return Err(format!("[{}] 暂未接入：{note}", adapter.descriptor().display_name).into());
+    }
+
+    let language = match opts.cli_language {
+        Some(lang) => {
+            if !caps.supported_languages.contains(&lang) {
+                let supported: Vec<_> = caps.supported_languages.iter().map(Language::as_str).collect();
+                return Err(format!(
+                    "[{}] 不支持搜索语言 {}（支持：{}）",
+                    adapter.descriptor().display_name,
+                    lang,
+                    supported.join(", ")
+                )
+                .into());
+            }
+            lang
+        }
+        None => {
+            if caps.supported_languages.contains(&opts.config.general.language) {
+                opts.config.general.language
+            } else {
+                caps.supported_languages[0]
+            }
+        }
+    };
+
+    let mut game_options = opts.config.game_options_for(adapter);
+    for (k, v) in &opts.game_option_overrides {
+        game_options.insert(k.clone(), v.clone());
+    }
+    adapter.validate_runtime_options(&game_options)?;
+
     let path = workflow::catalog_path_for(adapter)?;
     let catalog = workflow::load_catalog(&path)?;
     let hits = search_with_mode(
         &catalog,
         &opts.speaker,
         &opts.keyword,
-        opts.language,
+        language,
         opts.search_mode,
     )?;
     if hits.is_empty() {
@@ -593,10 +681,13 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
         format!("{} {}ms", opts.transition.kind, opts.transition.duration_ms)
     };
 
-    let sub_hint = opts.subtitle.display_summary();
+    let game_summary_hint = adapter
+        .format_runtime_summary(&game_options, language)
+        .map(|s| format!("{s}，"))
+        .unwrap_or_default();
     if let Some(output_dir) = opts.record_dir {
         eprintln!(
-            "准备在 [{}] 自动播放并逐句录制 {} 条台词至 {}（字幕：{sub_hint}，{}fps，尺寸：{}，句尾留白 {}ms，转场：{trans_hint}）...",
+            "准备在 [{}] 自动播放并逐句录制 {} 条台词至 {}（{game_summary_hint}{}fps，尺寸：{}，句尾留白 {}ms，转场：{trans_hint}）...",
             adapter.descriptor().display_name,
             items.len(),
             output_dir.display(),
@@ -604,7 +695,7 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
             opts.display,
             opts.post_wait_ms
         );
-        let mut rec_opts = RecorderOptions::from_config(output_dir.clone(), &opts.recorder_template);
+        let mut rec_opts = RecorderOptions::from_config(output_dir.clone(), &opts.config);
         rec_opts.fps = opts.fps;
         rec_opts.post_line_wait_ms = opts.post_wait_ms;
         rec_opts.display = opts.display;
@@ -617,7 +708,8 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
                 mode: PlaybackMode::Automated,
                 transition: opts.transition,
                 display: opts.display,
-                subtitle: opts.subtitle,
+                fallback_language: language,
+                game_options,
                 recording: Some(RecordingHint {
                     post_line_wait_ms: opts.post_wait_ms,
                 }),
@@ -656,7 +748,7 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
             "游戏内点击推进，开启 AUTO 可自动连续播放"
         };
         eprintln!(
-            "准备按所选顺序在 [{}] 播出 {} 条台词（{mode_hint}，字幕：{sub_hint}，尺寸：{}，转场：{trans_hint}）...",
+            "准备按所选顺序在 [{}] 播出 {} 条台词（{mode_hint}，{game_summary_hint}尺寸：{}，转场：{trans_hint}）...",
             adapter.descriptor().display_name,
             items.len(),
             opts.display
@@ -670,7 +762,8 @@ fn run_search(opts: SearchOptions) -> Result<(), Box<dyn std::error::Error>> {
                 mode,
                 transition: opts.transition,
                 display: opts.display,
-                subtitle: opts.subtitle,
+                fallback_language: language,
+                game_options,
                 recording: None,
                 runtime: opts.runtime,
             },

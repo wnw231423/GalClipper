@@ -101,7 +101,7 @@ pub fn select_items(hits: &[SearchHit<'_>], indices: &[usize]) -> Result<Vec<Pla
             position: hit.position.clone(),
             speaker: hit.speaker.to_owned(),
             text: hit.text.to_owned(),
-            subtitle: None,
+            language: None,
         });
     }
     Ok(items)
